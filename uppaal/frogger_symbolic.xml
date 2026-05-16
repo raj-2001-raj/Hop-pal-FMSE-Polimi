@@ -1,0 +1,546 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE nta PUBLIC '-//Uppaal Team//DTD Flat System 1.6//EN' 'http://www.it.uu.se/research/group/darts/uppaal/flat-1_6.dtd'>
+<nta>
+	<declaration>
+/* HOP-PAAL Symbolic - First level, UP only, row-based (12 automata) */
+/* FROGGER_MODE: 0 = env only (Q-I, Q-II)  |  1 = full model with Frogger (Q-III to Q-VII) */
+const int FROGGER_MODE = 1;
+const int W=18; const int H=13; const int NBAYS=5;
+const int INIT_LIVES=5; const int INIT_TOUT=300;
+const int TOUT_RED=20; const int SPAWN_DLY=20;
+const int MOVE_DLY=1; const int FROG_X0=9; const int FROG_Y0=0;
+const int BAY_L[NBAYS]={0,4,8,12,16};
+const int NV=11;
+const int V_ROW[NV]={1,1,2,2,3,3,3,4,4,5,5};
+const int V_X0[NV]={4,14,2,12,4,9,17,2,11,3,15};
+const int V_SZ[NV]={1,1,1,1,1,1,1,1,1,2,2};
+const int V_SPD[NV]={3,3,10,10,5,5,5,4,4,7,7};
+const int V_DIR[NV]={-1,-1,1,1,-1,-1,-1,1,1,-1,-1};
+const int NF=18;
+const int F_ROW[NF]={7,7,7,7,7,7,7,7,8,8,8,9,10,10,10,10,11,11};
+const int F_X0[NF]={0,2,5,7,9,13,15,17,0,7,12,3,1,3,9,11,1,11};
+const int F_SZ[NF]={1,1,1,1,1,1,1,1,3,3,3,9,1,1,1,1,5,5};
+const int F_SPD[NF]={6,6,6,6,6,6,6,6,2,2,2,7,2,2,2,2,2,2};
+const int F_DIR[NF]={-1,-1,-1,-1,-1,-1,-1,-1,1,1,1,1,-1,-1,-1,-1,1,1};
+const bool F_DIVE[NF]={false,false,false,false,false,true,true,true,false,false,false,false,false,false,true,true,false,false};
+const int EMERGED=0; const int DIVING_S=1;
+const int SUBMERGED=2; const int EMERGING=3;
+const int D_DUR[4]={10,5,10,5};
+const int ROW_VSTART[5]={0,2,4,7,9};
+const int ROW_VEND[5]={1,3,6,8,10};
+const int ROW_VSPD[5]={3,10,5,4,7};
+const int ROW_FSTART[5]={0,8,11,12,16};
+const int ROW_FEND[5]={7,10,11,15,17};
+const int ROW_FSPD[5]={6,2,7,2,2};
+int vx[NV]; int fx[NF]; int ds[NF];
+bool vOff[NV]; bool fOff[NF];
+bool bayOcc[NBAYS]={false,false,false,false,false};
+int frogX=FROG_X0; int frogY=FROG_Y0;
+bool frogAlive=true; int frogRide=-1;
+int lives=INIT_LIVES; int score=0; int level=1;
+int baysFilled=0; bool gameOver=false;
+clock gt;
+int vOffCount[NV]; int fOffCount[NF]; int frogOff[NF];
+/**
+ * wrap - Toroidal horizontal wrapping (true modulo).
+ * @param x  The raw x-coordinate (may be arbitrarily negative or &gt;= W).
+ * @return   The wrapped coordinate in [0, W-1].
+ */
+int wrap(int x){
+    while(x&lt;0) x+=W;
+    return x%W;
+}
+/**
+ * isBay - Check whether a given x-coordinate falls inside any home bay.
+ * @param x  The x-coordinate to test.
+ * @return   true if x is at position BAY_L[i] or BAY_L[i]+1 for some bay i.
+ */
+bool isBay(int x){
+    int i;
+    for(i=0;i&lt;NBAYS;i++)
+        if(x==BAY_L[i]||x==BAY_L[i]+1) return true;
+    return false;
+}
+/**
+ * getBay - Return the index of the home bay at a given x-coordinate.
+ * @param x  The x-coordinate to test.
+ * @return   The bay index in [0, NBAYS-1], or -1 if x is not inside any bay.
+ */
+int getBay(int x){
+    int i;
+    for(i=0;i&lt;NBAYS;i++)
+        if(x==BAY_L[i]||x==BAY_L[i]+1) return i;
+    return -1;
+}
+/**
+ * vehAt - Test whether any vehicle segment occupies a given cell.
+ * Iterates over all NV vehicles; for each vehicle whose row matches y
+ * and that is not currently OffMap (vOff[i] == false),
+ * checks every segment offset [0, V_SZ[i]-1] using toroidal wrapping.
+ * @param x  The x-coordinate of the cell.
+ * @param y  The y-coordinate (row) of the cell.
+ * @return   true if at least one vehicle segment covers (x, y).
+ */
+bool vehAt(int x,int y){
+    int i,s;
+    for(i=0;i&lt;NV;i++)
+        if(V_ROW[i]==y &amp;&amp; !vOff[i])
+            for(s=0;s&lt;V_SZ[i];s++)
+                if(wrap(vx[i]+s)==x) return true;
+    return false;
+}
+/**
+ * fltAt - Find which floating object covers a given cell.
+ * Iterates over all NF floats; for each float whose row matches y
+ * and that is not currently OffMap (fOff[i] == false),
+ * checks every segment offset [0, F_SZ[i]-1] using toroidal wrapping.
+ * @param x  The x-coordinate of the cell.
+ * @param y  The y-coordinate (row) of the cell.
+ * @return   The float index i in [0, NF-1] if found, or -1 if no float covers (x, y).
+ */
+int fltAt(int x,int y){
+    int i,s;
+    for(i=0;i&lt;NF;i++)
+        if(F_ROW[i]==y &amp;&amp; !fOff[i])
+            for(s=0;s&lt;F_SZ[i];s++)
+                if(wrap(fx[i]+s)==x) return i;
+    return -1;
+}
+/**
+ * fltSafe - Check whether a floating object is safe to stand on.
+ * A float is unsafe if it is a diving turtle currently in the SUBMERGED phase.
+ * @param i  The float index to check. May be -1 (no float).
+ * @return   true if the float exists and is not submerged; false otherwise.
+ */
+bool fltSafe(int i){
+    if(i&lt;0) return false;
+    if(F_DIVE[i] &amp;&amp; ds[i]==SUBMERGED) return false;
+    return true;
+}
+/**
+ * tout - Compute the current level timeout in time units.
+ * The timeout decreases by TOUT_RED for each level above 1.
+ * @return  The timeout value: INIT_TOUT - TOUT_RED * (level - 1).
+ */
+int tout(){return INIT_TOUT-TOUT_RED*(level-1);}
+/**
+ * killFrog - Handle frog death in the symbolic model.
+ * Sets frogAlive to false, detaches from any ride, decrements lives.
+ * When lives reach zero, sets gameOver to true.
+ */
+void killFrog(){
+    frogAlive=false; frogRide=-1; lives--;
+    if(lives&lt;=0) gameOver=true;
+}
+/**
+ * respawn - Reset the frog to its starting position after a death.
+ * Places the frog at (FROG_X0, FROG_Y0), marks it alive, and detaches
+ * from any float ride.
+ */
+void respawn(){
+    frogX=FROG_X0; frogY=FROG_Y0;
+    frogAlive=true; frogRide=-1;
+}
+/**
+ * reachBay - Handle the frog successfully reaching a home bay.
+ * Marks the bay as occupied, awards 5 score points, and increments baysFilled.
+ * If all NBAYS bays are filled, awards a 100-point bonus, advances the level,
+ * and resets all bay occupation flags and baysFilled counter to 0.
+ * Sets frogAlive=false (without losing a life) so the automaton transitions
+ * through Dead -&gt; Spawn -&gt; Active, enforcing the 2-second delay and
+ * resetting the timeout clock tc as required by the specification.
+ * @param b  The bay index in [0, NBAYS-1] that the frog reached.
+ */
+void reachBay(int b){
+    int i;
+    bayOcc[b]=true; score+=5; baysFilled++;
+    if(baysFilled==NBAYS){
+        score+=100; level++; baysFilled=0;
+        for(i=0;i&lt;NBAYS;i++) bayOcc[i]=false;
+    }
+    frogAlive=false; frogRide=-1;
+}
+/**
+ * checkFrogSafety - Inline collision detection for the symbolic model.
+ * Called after every vehicle step, float step, and diver submerge transition.
+ * If the frog is on a road row (1-5) and overlaps a vehicle, it dies.
+ * If the frog is on a river row (7-11) and is not on a safe float, it dies.
+ * Does nothing if the frog is already dead.
+ */
+void checkFrogSafety(){
+    int f;
+    if(!frogAlive) return;
+    if(frogRide&gt;=0 &amp;&amp; fOff[frogRide]) return;
+    if(frogY&gt;=1 &amp;&amp; frogY&lt;=5 &amp;&amp; vehAt(frogX,frogY)){killFrog(); return;}
+    if(frogY&gt;=7 &amp;&amp; frogY&lt;=11){
+        f=fltAt(frogX,frogY);
+        if(f&lt;0||!fltSafe(f)){killFrog(); return;}
+    }
+}
+
+/**
+ * frogOnSubmergedDiver - True if the frog just died on a submerged diving turtle.
+ * Captures the Q-VII witness condition in one readable predicate.
+ */
+bool frogOnSubmergedDiver(){
+    int f=fltAt(frogX,frogY);
+    return !frogAlive
+        &amp;&amp; frogY&gt;=7 &amp;&amp; frogY&lt;=11
+        &amp;&amp; f&gt;=0
+        &amp;&amp; F_DIVE[f]
+        &amp;&amp; ds[f]==SUBMERGED;
+}
+void stepVRow(int ri){
+    int i;
+    for(i=ROW_VSTART[ri];i&lt;=ROW_VEND[ri];i++){
+        if(!vOff[i]){
+            vx[i]+=V_DIR[i];
+            if((V_DIR[i]==1&amp;&amp;vx[i]&gt;=W)||(V_DIR[i]==-1&amp;&amp;vx[i]+V_SZ[i]-1&lt;0)){
+                vOff[i]=true; vOffCount[i]=2;
+            }
+        }else{
+            vOffCount[i]--;
+            if(vOffCount[i]&lt;=0){
+                if(V_DIR[i]==1) vx[i]=0;
+                else vx[i]=W-V_SZ[i];
+                vOff[i]=false;
+            }
+        }
+    }
+    checkFrogSafety();
+}
+void stepFRow(int ri){
+    int i;
+    for(i=ROW_FSTART[ri];i&lt;=ROW_FEND[ri];i++){
+        if(!fOff[i]){
+            if(frogRide==i) frogX=wrap(frogX+F_DIR[i]);
+            fx[i]+=F_DIR[i];
+            if((F_DIR[i]==1&amp;&amp;fx[i]&gt;=W)||(F_DIR[i]==-1&amp;&amp;fx[i]+F_SZ[i]-1&lt;0)){
+                if(frogRide==i) frogOff[i]=frogX-fx[i];
+                fOff[i]=true; fOffCount[i]=2;
+            }
+        }else{
+            fOffCount[i]--;
+            if(fOffCount[i]&lt;=0){
+                if(F_DIR[i]==1) fx[i]=0;
+                else fx[i]=W-F_SZ[i];
+                fOff[i]=false;
+                if(frogRide==i) frogX=wrap(fx[i]+frogOff[i]);
+            }
+        }
+    }
+    checkFrogSafety();
+}
+/**
+ * initGame - Initialise all entity positions at game start.
+ * Sets every vehicle vx[i] to its starting x-coordinate V_X0[i],
+ * marks all vehicles and floats as on-map (vOff/fOff = false),
+ * and every float fx[i] to F_X0[i] with diver state ds[i] = EMERGED.
+ * Called exactly once by the Init automaton.
+ */
+void initGame(){
+    int i;
+    for(i=0;i&lt;NV;i++){vx[i]=V_X0[i]; vOff[i]=false;}
+    for(i=0;i&lt;NF;i++){fx[i]=F_X0[i]; ds[i]=EMERGED; fOff[i]=false;}
+    for(i=0;i&lt;NV;i++) vOffCount[i]=0;
+    for(i=0;i&lt;NF;i++){fOffCount[i]=0; frogOff[i]=0;}
+}
+</declaration>
+	<template>
+		<name x="5" y="5">VehicleRow</name>
+		<parameter>const int ri</parameter>
+		<declaration>clock c;</declaration>
+		<location id="id0" x="-170" y="-85">
+			<name x="-180" y="-119">Moving</name>
+			<label kind="invariant" x="-255" y="-68">c &lt;= ROW_VSPD[ri]</label>
+		</location>
+		<init ref="id0"/>
+		<transition id="id1">
+			<source ref="id0"/>
+			<target ref="id0"/>
+			<label kind="guard" x="-340" y="-119">c==ROW_VSPD[ri]</label>
+			<label kind="assignment" x="-340" y="-102">stepVRow(ri), c=0</label>
+			<nail x="-238" y="-119"/>
+			<nail x="-238" y="-51"/>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">FltRow</name>
+		<parameter>const int ri</parameter>
+		<declaration>clock c;</declaration>
+		<location id="id2" x="-170" y="-85">
+			<name x="-180" y="-119">Moving</name>
+			<label kind="invariant" x="-255" y="-68">c &lt;= ROW_FSPD[ri]</label>
+		</location>
+		<init ref="id2"/>
+		<transition id="id3">
+			<source ref="id2"/>
+			<target ref="id2"/>
+			<label kind="guard" x="-340" y="-119">c==ROW_FSPD[ri]</label>
+			<label kind="assignment" x="-340" y="-102">stepFRow(ri), c=0</label>
+			<nail x="-238" y="-119"/>
+			<nail x="-238" y="-51"/>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">FltDiveRow</name>
+		<parameter>const int ri</parameter>
+		<declaration>
+clock c; clock dc;
+void setDiveState(int phase){
+    int i;
+    for(i=ROW_FSTART[ri];i&lt;=ROW_FEND[ri];i++)
+        if(F_DIVE[i]) ds[i]=phase;
+    if(phase==SUBMERGED) checkFrogSafety();
+}
+</declaration>
+		<location id="id4" x="-228" y="-127">
+			<name x="-306" y="-136">Emerged</name>
+			<label kind="invariant" x="-374" y="-110">c &lt;= ROW_FSPD[ri] &amp;&amp; dc &lt;= D_DUR[EMERGED]</label>
+		</location>
+		<location id="id5" x="238" y="-119">
+			<name x="238" y="-153">Diving</name>
+			<label kind="invariant" x="68" y="-110">c &lt;= ROW_FSPD[ri] &amp;&amp; dc &lt;= D_DUR[DIVING_S]</label>
+		</location>
+		<location id="id6" x="246" y="187">
+			<name x="255" y="161">Submerged</name>
+			<label kind="invariant" x="102" y="144">c &lt;= ROW_FSPD[ri] &amp;&amp; dc &lt;= D_DUR[SUBMERGED]</label>
+		</location>
+		<location id="id7" x="-221" y="187">
+			<name x="-306" y="170">Emerging</name>
+			<label kind="invariant" x="-416" y="153">c &lt;= ROW_FSPD[ri] &amp;&amp; dc &lt;= D_DUR[EMERGING]</label>
+		</location>
+		<init ref="id4"/>
+		<transition id="id8">
+			<source ref="id4"/>
+			<target ref="id4"/>
+			<label kind="guard" x="-331" y="-263">c==ROW_FSPD[ri]</label>
+			<label kind="assignment" x="-340" y="-229">stepFRow(ri), c=0</label>
+			<nail x="-381" y="-237"/>
+			<nail x="-177" y="-237"/>
+		</transition>
+		<transition id="id9">
+			<source ref="id5"/>
+			<target ref="id5"/>
+			<label kind="guard" x="297" y="-212">c==ROW_FSPD[ri]</label>
+			<label kind="assignment" x="306" y="-187">stepFRow(ri), c=0</label>
+			<nail x="220" y="-255"/>
+			<nail x="356" y="-119"/>
+		</transition>
+		<transition id="id10">
+			<source ref="id6"/>
+			<target ref="id6"/>
+			<label kind="guard" x="272" y="195">c==ROW_FSPD[ri]</label>
+			<label kind="assignment" x="297" y="212">stepFRow(ri), c=0</label>
+			<nail x="425" y="187"/>
+			<nail x="331" y="357"/>
+		</transition>
+		<transition id="id11">
+			<source ref="id7"/>
+			<target ref="id7"/>
+			<label kind="guard" x="-365" y="195">c==ROW_FSPD[ri]</label>
+			<label kind="assignment" x="-484" y="212">stepFRow(ri), c=0</label>
+			<nail x="-383" y="187"/>
+			<nail x="-357" y="348"/>
+		</transition>
+		<transition id="id12">
+			<source ref="id4"/>
+			<target ref="id5"/>
+			<label kind="guard" x="-93" y="-161">dc==D_DUR[EMERGED]</label>
+			<label kind="assignment" x="-110" y="-144">setDiveState(DIVING_S), dc=0</label>
+		</transition>
+		<transition id="id13">
+			<source ref="id5"/>
+			<target ref="id6"/>
+			<label kind="guard" x="59" y="-42">dc==D_DUR[DIVING_S]</label>
+			<label kind="assignment" x="59" y="-25">setDiveState(SUBMERGED), dc=0</label>
+		</transition>
+		<transition id="id14">
+			<source ref="id6"/>
+			<target ref="id7"/>
+			<label kind="guard" x="-59" y="187">dc==D_DUR[SUBMERGED]</label>
+			<label kind="assignment" x="-85" y="204">setDiveState(EMERGING), dc=0</label>
+		</transition>
+		<transition id="id15">
+			<source ref="id7"/>
+			<target ref="id4"/>
+			<label kind="guard" x="-399" y="-25">dc==D_DUR[EMERGING]</label>
+			<label kind="assignment" x="-399" y="-8">setDiveState(EMERGED), dc=0</label>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">Frogger</name>
+		<declaration>
+clock sc; clock mc; clock tc;
+bool canUp(){
+    int ny=frogY+1;
+    if(ny&gt;=H) return false;
+    if(ny==12 &amp;&amp; !isBay(frogX)) return false;
+    return true;
+}
+void doUp(){
+    int ny=frogY+1; int b; int f;
+    frogY=ny; frogRide=-1;
+    score++;
+    if(ny==12 &amp;&amp; isBay(frogX)){
+        b=getBay(frogX);
+        if(b&gt;=0 &amp;&amp; !bayOcc[b]){reachBay(b); return;}
+        else{killFrog(); return;}
+    }
+    if(ny&gt;=7 &amp;&amp; ny&lt;=11){
+        f=fltAt(frogX,ny);
+        if(f&gt;=0 &amp;&amp; fltSafe(f)){frogRide=f;}
+        else{killFrog(); return;}
+    }
+    if(ny&gt;=1 &amp;&amp; ny&lt;=5){
+        if(vehAt(frogX,ny)){killFrog(); return;}
+    }
+}
+</declaration>
+		<location id="id16" x="-586" y="-102">
+			<name x="-616" y="-136">Disabled</name>
+		</location>
+		<location id="id17" x="-365" y="-102">
+			<name x="-375" y="-136">Spawn</name>
+			<label kind="invariant" x="-416" y="-85">sc &lt;= SPAWN_DLY</label>
+		</location>
+		<location id="id18" x="85" y="-110">
+			<name x="75" y="-144">Active</name>
+			<label kind="invariant" x="34" y="-170">tc &lt;= tout()</label>
+		</location>
+		<location id="id19" x="-484" y="204">
+			<name x="-494" y="221">Dead</name>
+			<committed/>
+		</location>
+		<location id="id20" x="-637" y="102">
+			<name x="-647" y="119">Over</name>
+		</location>
+		<init ref="id16"/>
+		<transition id="id21">
+			<source ref="id16"/>
+			<target ref="id17"/>
+			<label kind="guard" x="-544" y="-119">FROGGER_MODE == 1</label>
+			<label kind="assignment" x="-518" y="-102">sc=0</label>
+		</transition>
+		<transition id="id22">
+			<source ref="id17"/>
+			<target ref="id18"/>
+			<label kind="guard" x="-229" y="-127">sc==SPAWN_DLY</label>
+			<label kind="assignment" x="-212" y="-102">mc=0, tc=0</label>
+		</transition>
+		<transition id="id23">
+			<source ref="id18"/>
+			<target ref="id18"/>
+			<label kind="guard" x="26" y="-229">mc &gt;= MOVE_DLY &amp;&amp; frogAlive &amp;&amp; canUp()</label>
+			<label kind="assignment" x="111" y="-212">doUp(), mc=0</label>
+			<nail x="256" y="-203"/>
+			<nail x="264" y="-41"/>
+		</transition>
+		<transition id="id24">
+			<source ref="id18"/>
+			<target ref="id19"/>
+			<label kind="guard" x="-238" y="8">!frogAlive &amp;&amp; !gameOver</label>
+		</transition>
+		<transition id="id25">
+			<source ref="id18"/>
+			<target ref="id20"/>
+			<label kind="guard" x="-637" y="-195">!frogAlive &amp;&amp; gameOver</label>
+			<nail x="-535" y="-171"/>
+			<nail x="-637" y="-171"/>
+		</transition>
+		<transition id="id26">
+			<source ref="id19"/>
+			<target ref="id17"/>
+			<label kind="assignment" x="-476" y="-42">respawn(), sc=0</label>
+		</transition>
+		<transition id="id27">
+			<source ref="id18"/>
+			<target ref="id19"/>
+			<label kind="guard" x="-425" y="178">tc==tout() &amp;&amp; frogAlive &amp;&amp; !gameOver &amp;&amp; lives &gt; 1</label>
+			<label kind="assignment" x="-119" y="195">killFrog()</label>
+			<nail x="-8" y="229"/>
+		</transition>
+		<transition id="id28">
+			<source ref="id18"/>
+			<target ref="id20"/>
+			<label kind="guard" x="-416" y="323">tc==tout() &amp;&amp; frogAlive &amp;&amp; lives &lt;= 1</label>
+			<label kind="assignment" x="-416" y="348">killFrog()</label>
+			<nail x="85" y="314"/>
+			<nail x="-637" y="314"/>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">Init</name>
+		<location id="id29" x="-102" y="-68">
+			<name x="-112" y="-102">S0</name>
+			<committed/>
+		</location>
+		<location id="id30" x="68" y="-68">
+			<name x="58" y="-102">Done</name>
+		</location>
+		<init ref="id29"/>
+		<transition id="id31">
+			<source ref="id29"/>
+			<target ref="id30"/>
+			<label kind="assignment" x="-34" y="-51">initGame()</label>
+		</transition>
+	</template>
+	<system>
+/* Single system declaration — no switching needed.
+ * Change FROGGER_MODE in Global Declarations:
+ *   0 = Frogger disabled (use for Q-I and Q-II)
+ *   1 = Frogger active   (use for Q-III through Q-VII)
+ */
+vr0=VehicleRow(0); vr1=VehicleRow(1); vr2=VehicleRow(2);
+vr3=VehicleRow(3); vr4=VehicleRow(4);
+fr1=FltRow(1); fr2=FltRow(2); fr4=FltRow(4);
+fdr0=FltDiveRow(0); fdr3=FltDiveRow(3);
+frog=Frogger();
+ini=Init();
+system vr0,vr1,vr2,vr3,vr4,fr1,fr2,fr4,fdr0,fdr3,frog,ini;
+</system>
+	<queries>
+		<query>
+			<formula>A[] not deadlock</formula>
+			<comment>Query I - Deadlock freedom. NOTE: switch to Variant A (env only, no Frogger) in System Declarations before running this query.</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 15:30:35 +0200">
+			</result>
+		</query>
+		<query>
+			<formula>A[] (forall(i:int[0,NV-1]) (vOff[i] || (vx[i] &gt;= -2 &amp;&amp; vx[i] &lt;= W))) &amp;&amp; (forall(j:int[0,NF-1]) (fOff[j] || (fx[j] &gt;= -1 &amp;&amp; fx[j] &lt;= W)))</formula>
+			<comment>Query II - On-map vehicles stay in [-2,W] and on-map floats stay in [-1,W]. NOTE: switch to Variant A (env only, no Frogger) in System Declarations before running this query.</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 15:30:57 +0200">
+			</result>
+		</query>
+		<query>
+			<formula>E&lt;&gt; (bayOcc[0])</formula>
+			<comment>Query III - Frogger reaches the leftmost home bay (0,12)-(1,12). Use Variant B (with Frogger).</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 15:31:52 +0200">
+			</result>
+		</query>
+		<query>
+			<formula>E&lt;&gt; (score == 17 &amp;&amp; bayOcc[2])</formula>
+			<comment>Query IV - Frogger scores exactly 17 (12 upward steps + 5 bay points) and reaches bay 2. Use Variant B (with Frogger).</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 15:31:59 +0200">
+			</result>
+		</query>
+		<query>
+			<formula>E&lt;&gt; (frogAlive &amp;&amp; frogY==6 &amp;&amp; lives==3)</formula>
+			<comment>Query V - Frogger alive at median row after 2 deaths (lives==3 means 2 lost). Use Variant B.</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 15:34:57 +0200">
+			</result>
+		</query>
+		<query>
+			<formula>E&lt;&gt; (frogAlive &amp;&amp; frogRide &gt;= 0 &amp;&amp; lives==5 &amp;&amp; gt == 100 &amp;&amp; (F_ROW[frogRide]==8 || F_ROW[frogRide]==9 || F_ROW[frogRide]==11) &amp;&amp; !F_DIVE[frogRide])</formula>
+			<comment>Query VI - Frogger alive on a non-diving log with 5 lives at exactly 10s (100 t.u.). Use Variant B.</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 15:44:08 +0200">
+			</result>
+		</query>
+		<query>
+			<formula>E&lt;&gt; frogOnSubmergedDiver()</formula>
+			<comment>Query VII - Frogger dies by diving turtle submerging. Use Variant B.</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 15:44:48 +0200">
+			</result>
+		</query>
+	</queries>
+</nta>

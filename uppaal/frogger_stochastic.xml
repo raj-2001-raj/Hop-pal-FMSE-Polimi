@@ -1,0 +1,5136 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE nta PUBLIC '-//Uppaal Team//DTD Flat System 1.6//EN' 'http://www.it.uu.se/research/group/darts/uppaal/flat-1_6.dtd'>
+<nta>
+	<declaration>
+/* HOP-PAAL Stochastic - two strategies in one file.
+ * Strategy A (default): FroggerSMC  — up:5, down:1, left:2, right:2
+ * Strategy B (alt):     FroggerAltSMC — up:2, down:0, left:4, right:4
+ * To switch strategy: edit the System Declarations block below. */
+const int W=18; const int H=13; const int NBAYS=5;
+const int INIT_LIVES=5; const int INIT_TOUT=300;
+const int TOUT_RED=20; const int SPAWN_DLY=20;
+const int MOVE_DLY=1; const int FROG_X0=9; const int FROG_Y0=0;
+const int BAY_L[NBAYS]={0,4,8,12,16};
+const int NV=11;
+const int V_ROW[NV]={1,1,2,2,3,3,3,4,4,5,5};
+const int V_X0[NV]={4,14,2,12,4,9,17,2,11,3,15};
+const int V_SZ[NV]={1,1,1,1,1,1,1,1,1,2,2};
+const int V_SPD[NV]={3,3,10,10,5,5,5,4,4,7,7};
+const int V_DIR[NV]={-1,-1,1,1,-1,-1,-1,1,1,-1,-1};
+const int NF=18;
+const int F_ROW[NF]={7,7,7,7,7,7,7,7,8,8,8,9,10,10,10,10,11,11};
+const int F_X0[NF]={0,2,5,7,9,13,15,17,0,7,12,3,1,3,9,11,1,11};
+const int F_SZ[NF]={1,1,1,1,1,1,1,1,3,3,3,9,1,1,1,1,5,5};
+const int F_SPD[NF]={6,6,6,6,6,6,6,6,2,2,2,7,2,2,2,2,2,2};
+const int F_DIR[NF]={-1,-1,-1,-1,-1,-1,-1,-1,1,1,1,1,-1,-1,-1,-1,1,1};
+const bool F_DIVE[NF]={false,false,false,false,false,true,true,true,false,false,false,false,false,false,true,true,false,false};
+const int EMERGED=0; const int DIVING_S=1;
+const int SUBMERGED=2; const int EMERGING=3;
+const int D_DUR[4]={10,5,10,5};
+const int ROW_VSTART[5]={0,2,4,7,9};
+const int ROW_VEND[5]={1,3,6,8,10};
+const int ROW_VSPD[5]={3,10,5,4,7};
+const int ROW_FSTART[5]={0,8,11,12,16};
+const int ROW_FEND[5]={7,10,11,15,17};
+const int ROW_FSPD[5]={6,2,7,2,2};
+int vx[NV]; int fx[NF]; int ds[NF];
+bool vOff[NV]; bool fOff[NF];
+bool bayOcc[NBAYS]={false,false,false,false,false};
+int frogX=FROG_X0; int frogY=FROG_Y0;
+bool frogAlive=true; int frogRide=-1;
+int lives=INIT_LIVES; int score=0; int level=1;
+int baysFilled=0; bool gameOver=false;
+clock gt;
+int vOffCount[NV]; int fOffCount[NF]; int frogOff[NF];
+/* STRATEGY: 1 = Baseline FroggerSMC  |  2 = Cautious FroggerAltSMC */
+const int STRATEGY = 2;
+int deathsByVehicle=0; int deathsByWater=0;
+int deathsByTimeout=0; int totalDeaths=0;
+int levelsCompleted=0;
+/**
+ * wrap - Toroidal horizontal wrapping (true modulo).
+ * @param x  The raw x-coordinate (may be arbitrarily negative or &gt;= W).
+ * @return   The wrapped coordinate in [0, W-1].
+ */
+int wrap(int x){
+    while(x&lt;0) x+=W;
+    return x%W;
+}
+/**
+ * isBay - Check whether a given x-coordinate falls inside any home bay.
+ * @param x  The x-coordinate to test.
+ * @return   true if x is at position BAY_L[i] or BAY_L[i]+1 for some bay i.
+ */
+bool isBay(int x){
+    int i;
+    for(i=0;i&lt;NBAYS;i++)
+        if(x==BAY_L[i]||x==BAY_L[i]+1) return true;
+    return false;
+}
+/**
+ * getBay - Return the index of the home bay at a given x-coordinate.
+ * @param x  The x-coordinate to test.
+ * @return   The bay index in [0, NBAYS-1], or -1 if x is not inside any bay.
+ */
+int getBay(int x){
+    int i;
+    for(i=0;i&lt;NBAYS;i++)
+        if(x==BAY_L[i]||x==BAY_L[i]+1) return i;
+    return -1;
+}
+/**
+ * vehAt - Test whether any vehicle segment occupies a given cell.
+ * Iterates over all NV vehicles; for each vehicle whose row matches y
+ * and that is not currently OffMap (vOff[i] == false),
+ * checks every segment offset [0, V_SZ[i]-1] using toroidal wrapping.
+ * @param x  The x-coordinate of the cell.
+ * @param y  The y-coordinate (row) of the cell.
+ * @return   true if at least one vehicle segment covers (x, y).
+ */
+bool vehAt(int x,int y){
+    int i,s;
+    for(i=0;i&lt;NV;i++)
+        if(V_ROW[i]==y &amp;&amp; !vOff[i])
+            for(s=0;s&lt;V_SZ[i];s++)
+                if(wrap(vx[i]+s)==x) return true;
+    return false;
+}
+/**
+ * fltAt - Find which floating object covers a given cell.
+ * Iterates over all NF floats; for each float whose row matches y
+ * and that is not currently OffMap (fOff[i] == false),
+ * checks every segment offset [0, F_SZ[i]-1] using toroidal wrapping.
+ * @param x  The x-coordinate of the cell.
+ * @param y  The y-coordinate (row) of the cell.
+ * @return   The float index i in [0, NF-1] if found, or -1 if no float covers (x, y).
+ */
+int fltAt(int x,int y){
+    int i,s;
+    for(i=0;i&lt;NF;i++)
+        if(F_ROW[i]==y &amp;&amp; !fOff[i])
+            for(s=0;s&lt;F_SZ[i];s++)
+                if(wrap(fx[i]+s)==x) return i;
+    return -1;
+}
+/**
+ * fltSafe - Check whether a floating object is safe to stand on.
+ * A float is unsafe if it is a diving turtle currently in the SUBMERGED phase.
+ * @param i  The float index to check. May be -1 (no float).
+ * @return   true if the float exists and is not submerged; false otherwise.
+ */
+bool fltSafe(int i){
+    if(i&lt;0) return false;
+    if(F_DIVE[i] &amp;&amp; ds[i]==SUBMERGED) return false;
+    return true;
+}
+/**
+ * tout - Compute the current level timeout in time units.
+ * The timeout decreases by TOUT_RED for each level above 1.
+ * @return  The timeout value: INIT_TOUT - TOUT_RED * (level - 1).
+ */
+int tout(){return INIT_TOUT-TOUT_RED*(level-1);}
+/**
+ * killFrog - Handle frog death in the stochastic model.
+ * Sets frogAlive to false, detaches from any ride, increments totalDeaths,
+ * decrements lives. When lives reach zero, sets gameOver to true.
+ */
+void killFrog(){
+    frogAlive=false; frogRide=-1;
+    totalDeaths++; lives--;
+    if(lives&lt;=0) gameOver=true;
+}
+/**
+ * killByVehicle - Record a vehicle-caused death and invoke killFrog.
+ * Increments the deathsByVehicle counter before delegating to killFrog().
+ */
+void killByVehicle(){deathsByVehicle++; killFrog();}
+/**
+ * killByWater - Record a drowning death and invoke killFrog.
+ * Increments the deathsByWater counter before delegating to killFrog().
+ */
+void killByWater(){deathsByWater++; killFrog();}
+/**
+ * killByTimeout - Record a timeout death and invoke killFrog.
+ * Increments the deathsByTimeout counter before delegating to killFrog().
+ */
+void killByTimeout(){deathsByTimeout++; killFrog();}
+/**
+ * respawn - Reset the frog to its starting position after a death.
+ * Places the frog at (FROG_X0, FROG_Y0), marks it alive, and detaches
+ * from any float ride.
+ */
+void respawn(){
+    frogX=FROG_X0; frogY=FROG_Y0;
+    frogAlive=true; frogRide=-1;
+}
+/**
+ * reachBay - Handle the frog successfully reaching a home bay.
+ * Marks the bay as occupied, awards 5 score points, and increments baysFilled.
+ * If all NBAYS bays are filled, awards a 100-point bonus, advances the level,
+ * and resets all bay occupation flags and baysFilled counter to 0.
+ * Sets frogAlive=false (without losing a life) so the automaton transitions
+ * through Dead -&gt; Spawn -&gt; Active, enforcing the 2-second delay and
+ * resetting the timeout clock tc as required by the specification.
+ * @param b  The bay index in [0, NBAYS-1] that the frog reached.
+ */
+void reachBay(int b){
+    int i;
+    bayOcc[b]=true; score+=5; baysFilled++;
+    if(baysFilled==NBAYS){
+        score+=100; level++; levelsCompleted++; baysFilled=0;
+        for(i=0;i&lt;NBAYS;i++) bayOcc[i]=false;
+    }
+    frogAlive=false; frogRide=-1;
+}
+/**
+ * checkFrogSafety - Inline collision detection for the stochastic model.
+ * Called after every vehicle step, float step, and diver submerge transition.
+ * If the frog is on a road row (1-5) and overlaps a vehicle, calls killByVehicle().
+ * If the frog is on a river row (7-11) and is not on a safe float, calls killByWater().
+ * Does nothing if the frog is already dead.
+ */
+void checkFrogSafety(){
+    int f;
+    if(!frogAlive) return;
+    if(frogRide&gt;=0 &amp;&amp; fOff[frogRide]) return;
+    if(frogY&gt;=1 &amp;&amp; frogY&lt;=5 &amp;&amp; vehAt(frogX,frogY)){killByVehicle(); return;}
+    if(frogY&gt;=7 &amp;&amp; frogY&lt;=11){
+        f=fltAt(frogX,frogY);
+        if(f&lt;0||!fltSafe(f)){killByWater(); return;}
+    }
+}
+/**
+ * initGame - Initialise all entity positions at game start.
+ * Sets every vehicle vx[i] to its starting x-coordinate V_X0[i],
+ * marks all vehicles and floats as on-map (vOff/fOff = false),
+ * and every float fx[i] to F_X0[i] with diver state ds[i] = EMERGED.
+ * Called exactly once by the Init automaton.
+ */
+void initGame(){
+    int i;
+    for(i=0;i&lt;NV;i++){vx[i]=V_X0[i]; vOff[i]=false;}
+    for(i=0;i&lt;NF;i++){fx[i]=F_X0[i]; ds[i]=EMERGED; fOff[i]=false;}
+    for(i=0;i&lt;NV;i++) vOffCount[i]=0;
+    for(i=0;i&lt;NF;i++){fOffCount[i]=0; frogOff[i]=0;}
+}
+</declaration>
+	<template>
+		<name x="5" y="5">Vehicle</name>
+		<parameter>const int id</parameter>
+		<declaration>
+/* Vehicle automaton: moves one cell per V_SPD[id] t.u.;
+   when it exits the map it waits 2*V_SPD[id] t.u. in OffMap,
+   then re-enters from the opposite edge. */
+clock c;
+bool off(){
+    if(V_DIR[id]==1) return (vx[id]&gt;=W);
+    return (vx[id]+V_SZ[id]-1&lt;0);
+}
+void step(){vx[id]+=V_DIR[id]; checkFrogSafety();}
+void goOffMap(){vOff[id]=true;}
+void reenter(){
+    if(V_DIR[id]==1) vx[id]=0;
+    else vx[id]=W-V_SZ[id];
+    vOff[id]=false;
+    checkFrogSafety();
+}
+</declaration>
+		<location id="id0" x="-170" y="-85">
+			<name x="-180" y="-119">Moving</name>
+			<label kind="invariant" x="-255" y="-68">c &lt;= V_SPD[id]</label>
+		</location>
+		<location id="id1" x="102" y="-85">
+			<name x="92" y="-119">OffMap</name>
+			<label kind="invariant" x="76" y="-68">c &lt;= 2*V_SPD[id]</label>
+		</location>
+		<init ref="id0"/>
+		<transition id="id2">
+			<source ref="id0"/>
+			<target ref="id0"/>
+			<label kind="guard" x="-340" y="-119">c==V_SPD[id] &amp;&amp; !off()</label>
+			<label kind="assignment" x="-340" y="-102">step(), c=0</label>
+			<nail x="-238" y="-119"/>
+			<nail x="-238" y="-51"/>
+		</transition>
+		<transition id="id3">
+			<source ref="id0"/>
+			<target ref="id1"/>
+			<label kind="guard" x="-76" y="-25">c==V_SPD[id] &amp;&amp; off()</label>
+			<label kind="assignment" x="-76" y="-8">goOffMap(), c=0</label>
+			<nail x="-34" y="-17"/>
+		</transition>
+		<transition id="id4">
+			<source ref="id1"/>
+			<target ref="id0"/>
+			<label kind="guard" x="-76" y="-170">c==2*V_SPD[id]</label>
+			<label kind="assignment" x="-76" y="-153">reenter(), c=0</label>
+			<nail x="-34" y="-153"/>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">TruckVehicle</name>
+		<parameter>const int id</parameter>
+		<declaration>
+/* TruckVehicle: stochastic variant of Vehicle for trucks (id 9,10).
+   Uses exponential rates (1:7 Moving, 1:14 OffMap) instead of clocks. */
+bool off(){
+    if(V_DIR[id]==1) return (vx[id]&gt;=W);
+    return (vx[id]+V_SZ[id]-1&lt;0);
+}
+void step(){vx[id]+=V_DIR[id]; checkFrogSafety();}
+void goOffMap(){vOff[id]=true;}
+void reenter(){
+    if(V_DIR[id]==1) vx[id]=0;
+    else vx[id]=W-V_SZ[id];
+    vOff[id]=false;
+    checkFrogSafety();
+}
+</declaration>
+		<location id="id5" x="-170" y="-85">
+			<name x="-180" y="-119">Moving</name>
+			<label kind="exponentialrate" x="-204" y="-68">1:7</label>
+		</location>
+		<location id="id6" x="102" y="-85">
+			<name x="92" y="-119">OffMap</name>
+			<label kind="exponentialrate" x="76" y="-68">1:14</label>
+		</location>
+		<init ref="id5"/>
+		<transition id="id7">
+			<source ref="id5"/>
+			<target ref="id5"/>
+			<label kind="guard" x="-297" y="-119">!off()</label>
+			<label kind="assignment" x="-297" y="-102">step()</label>
+			<nail x="-238" y="-119"/>
+			<nail x="-238" y="-51"/>
+		</transition>
+		<transition id="id8">
+			<source ref="id5"/>
+			<target ref="id6"/>
+			<label kind="guard" x="-76" y="-25">off()</label>
+			<label kind="assignment" x="-76" y="-8">goOffMap()</label>
+			<nail x="-34" y="-17"/>
+		</transition>
+		<transition id="id9">
+			<source ref="id6"/>
+			<target ref="id5"/>
+			<label kind="assignment" x="-68" y="-178">reenter()</label>
+			<nail x="-34" y="-153"/>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">Flt</name>
+		<parameter>const int id</parameter>
+		<declaration>
+/* Float/turtle automaton: moves one cell per F_SPD[id] t.u.;
+   when it exits the map it waits 2*F_SPD[id] t.u. in OffMap,
+   then re-enters from the opposite edge. If Frogger is riding this
+   float, its x-coordinate is updated on each step, and the ride
+   offset is preserved across the OffMap wrap. */
+clock c;
+int frogOffset;
+bool off(){
+    if(F_DIR[id]==1) return (fx[id]&gt;=W);
+    return (fx[id]+F_SZ[id]-1&lt;0);
+}
+void step(){
+    fx[id]+=F_DIR[id];
+    if(frogRide==id) frogX=wrap(frogX+F_DIR[id]);
+    checkFrogSafety();
+}
+void goOffMap(){
+    if(frogRide==id){frogOffset=frogX-fx[id];}
+    fOff[id]=true;
+}
+void reenter(){
+    if(F_DIR[id]==1) fx[id]=0;
+    else fx[id]=W-F_SZ[id];
+    fOff[id]=false;
+    if(frogRide==id){
+        frogX=wrap(fx[id]+frogOffset);
+    }
+    checkFrogSafety();
+}
+</declaration>
+		<location id="id10" x="-170" y="-85">
+			<name x="-180" y="-119">Moving</name>
+			<label kind="invariant" x="-255" y="-68">c &lt;= F_SPD[id]</label>
+		</location>
+		<location id="id11" x="102" y="-85">
+			<name x="92" y="-119">OffMap</name>
+			<label kind="invariant" x="76" y="-68">c &lt;= 2*F_SPD[id]</label>
+		</location>
+		<init ref="id10"/>
+		<transition id="id12">
+			<source ref="id10"/>
+			<target ref="id10"/>
+			<label kind="guard" x="-340" y="-119">c==F_SPD[id] &amp;&amp; !off()</label>
+			<label kind="assignment" x="-340" y="-102">step(), c=0</label>
+			<nail x="-238" y="-119"/>
+			<nail x="-238" y="-51"/>
+		</transition>
+		<transition id="id13">
+			<source ref="id10"/>
+			<target ref="id11"/>
+			<label kind="guard" x="-76" y="-25">c==F_SPD[id] &amp;&amp; off()</label>
+			<label kind="assignment" x="-76" y="-8">goOffMap(), c=0</label>
+			<nail x="-34" y="-17"/>
+		</transition>
+		<transition id="id14">
+			<source ref="id11"/>
+			<target ref="id10"/>
+			<label kind="guard" x="-76" y="-170">c==2*F_SPD[id]</label>
+			<label kind="assignment" x="-76" y="-153">reenter(), c=0</label>
+			<nail x="-34" y="-153"/>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">Diver</name>
+		<parameter>const int id</parameter>
+		<declaration>clock dc;</declaration>
+		<location id="id15" x="-221" y="-119">
+			<name x="-231" y="-153">Emerged</name>
+			<label kind="invariant" x="-306" y="-102">dc &lt;= D_DUR[EMERGED]</label>
+		</location>
+		<location id="id16" x="51" y="-119">
+			<name x="41" y="-153">Diving</name>
+			<label kind="invariant" x="17" y="-102">dc &lt;= D_DUR[DIVING_S]</label>
+		</location>
+		<location id="id17" x="51" y="85">
+			<name x="41" y="102">Submerged</name>
+			<label kind="invariant" x="8" y="119">dc &lt;= D_DUR[SUBMERGED]</label>
+		</location>
+		<location id="id18" x="-221" y="85">
+			<name x="-231" y="102">Emerging</name>
+			<label kind="invariant" x="-306" y="119">dc &lt;= D_DUR[EMERGING]</label>
+		</location>
+		<init ref="id15"/>
+		<transition id="id19">
+			<source ref="id15"/>
+			<target ref="id16"/>
+			<label kind="guard" x="-153" y="-187">dc==D_DUR[EMERGED]</label>
+			<label kind="assignment" x="-153" y="-170">ds[id]=DIVING_S, dc=0</label>
+		</transition>
+		<transition id="id20">
+			<source ref="id16"/>
+			<target ref="id17"/>
+			<label kind="guard" x="59" y="-42">dc==D_DUR[DIVING_S]</label>
+			<label kind="assignment" x="59" y="-25">ds[id]=SUBMERGED, dc=0, checkFrogSafety()</label>
+		</transition>
+		<transition id="id21">
+			<source ref="id17"/>
+			<target ref="id18"/>
+			<label kind="guard" x="-153" y="153">dc==D_DUR[SUBMERGED]</label>
+			<label kind="assignment" x="-153" y="170">ds[id]=EMERGING, dc=0</label>
+		</transition>
+		<transition id="id22">
+			<source ref="id18"/>
+			<target ref="id15"/>
+			<label kind="guard" x="-357" y="-42">dc==D_DUR[EMERGING]</label>
+			<label kind="assignment" x="-357" y="-25">ds[id]=EMERGED, dc=0</label>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">FroggerSMC</name>
+		<declaration>
+clock sc; clock mc; clock tc;
+/**
+ * inWormhole - Check whether the frog is riding a float that is currently
+ * in the OffMap state (traversing the "wormhole" wrap).
+ * While in the wormhole the frog cannot move; it must wait for the float
+ * to re-enter the map.
+ * @return true if frogRide &gt;= 0 and fOff[frogRide] is true.
+ */
+bool inWormhole(){return (frogRide&gt;=0 &amp;&amp; fOff[frogRide]);}
+bool canUp(){
+    int ny=frogY+1;
+    if(ny&gt;=H) return false;
+    if(ny==12 &amp;&amp; !isBay(frogX)) return false;
+    return true;
+}
+bool canDown(){return (frogY&gt;0);}
+bool canLeft(){return (frogX&gt;0);}
+bool canRight(){return (frogX&lt;W-1);}
+void doMove(int dx, int dy){
+    int nx; int ny; int b; int f;
+    nx=frogX+dx; ny=frogY+dy;
+    if(nx&lt;0||nx&gt;=W||ny&lt;0||ny&gt;=H) return;
+    frogX=nx; frogY=ny; frogRide=-1;
+    if(dy==1){score++;}
+    if(ny==12 &amp;&amp; isBay(nx)){
+        b=getBay(nx);
+        if(b&gt;=0 &amp;&amp; !bayOcc[b]){reachBay(b); return;}
+        else{killByWater(); return;}
+    }
+    if(ny&gt;=7 &amp;&amp; ny&lt;=11){
+        f=fltAt(nx,ny);
+        if(f&gt;=0 &amp;&amp; fltSafe(f)){frogRide=f;}
+        else{killByWater(); return;}
+    }
+    if(ny&gt;=1 &amp;&amp; ny&lt;=5){
+        if(vehAt(nx,ny)){killByVehicle(); return;}
+    }
+}
+</declaration>
+		<location id="id23" x="-510" y="-102">
+			<name x="-540" y="-136">Disabled</name>
+			<committed/>
+		</location>
+		<location id="id24" x="-306" y="-102">
+			<name x="-316" y="-136">Spawn</name>
+			<label kind="invariant" x="-374" y="-85">sc &lt;= SPAWN_DLY</label>
+		</location>
+		<location id="id25" x="-34" y="-102">
+			<name x="-44" y="-136">Active</name>
+			<label kind="invariant" x="-85" y="-85">tc &lt;= tout() &amp;&amp; mc &lt;= MOVE_DLY</label>
+		</location>
+		<location id="id26" x="-25" y="-450">
+			<name x="1" y="-467">Choose</name>
+			<urgent/>
+		</location>
+		<location id="id27" x="-25" y="178">
+			<name x="-35" y="195">Dead</name>
+			<committed/>
+		</location>
+		<location id="id28" x="-510" y="34">
+			<name x="-520" y="51">Over</name>
+		</location>
+		<init ref="id23"/>
+		<transition id="id29">
+			<source ref="id23"/>
+			<target ref="id24"/>
+			<label kind="guard" x="-442" y="-119">STRATEGY == 1</label>
+			<label kind="assignment" x="-442" y="-102">sc=0</label>
+		</transition>
+		<transition id="id30">
+			<source ref="id23"/>
+			<target ref="id28"/>
+			<label kind="guard" x="-578" y="-68">STRATEGY != 1</label>
+		</transition>
+		<transition id="id31">
+			<source ref="id24"/>
+			<target ref="id25"/>
+			<label kind="guard" x="-238" y="-119">sc==SPAWN_DLY</label>
+			<label kind="assignment" x="-238" y="-102">mc=0, tc=0</label>
+		</transition>
+		<transition id="id32">
+			<source ref="id25"/>
+			<target ref="id26"/>
+			<label kind="guard" x="-170" y="-263">mc &gt;= MOVE_DLY &amp;&amp; frogAlive &amp;&amp; !inWormhole()</label>
+		</transition>
+		<transition id="id33">
+			<source ref="id25"/>
+			<target ref="id25"/>
+			<label kind="guard" x="-773" y="-365">mc &gt;= MOVE_DLY &amp;&amp; frogAlive &amp;&amp; inWormhole()</label>
+			<label kind="assignment" x="-773" y="-348">mc=0</label>
+			<nail x="-535" y="-348"/>
+			<nail x="-535" y="-212"/>
+		</transition>
+		<transition id="id34">
+			<source ref="id26"/>
+			<target ref="id25"/>
+			<label kind="guard" x="178" y="-399">canUp()</label>
+			<label kind="assignment" x="102" y="-382">doMove(0,1), mc=0</label>
+			<label kind="probability" x="195" y="-365">5</label>
+			<nail x="212" y="-374"/>
+			<nail x="221" y="-195"/>
+		</transition>
+		<transition id="id35">
+			<source ref="id26"/>
+			<target ref="id25"/>
+			<label kind="guard" x="212" y="-153">canDown()</label>
+			<label kind="assignment" x="178" y="-136">doMove(0,-1), mc=0</label>
+			<label kind="probability" x="272" y="-119">1</label>
+			<nail x="280" y="-449"/>
+			<nail x="289" y="-101"/>
+		</transition>
+		<transition id="id36">
+			<source ref="id26"/>
+			<target ref="id25"/>
+			<label kind="guard" x="-280" y="-416">canLeft()</label>
+			<label kind="assignment" x="-280" y="-382">doMove(-1,0), mc=0</label>
+			<label kind="probability" x="-272" y="-357">2</label>
+			<nail x="-289" y="-382"/>
+			<nail x="-280" y="-314"/>
+		</transition>
+		<transition id="id37">
+			<source ref="id26"/>
+			<target ref="id25"/>
+			<label kind="guard" x="-399" y="-459">canRight()</label>
+			<label kind="assignment" x="-306" y="-467">doMove(1,0), mc=0</label>
+			<label kind="probability" x="-382" y="-433">2</label>
+			<nail x="-365" y="-442"/>
+			<nail x="-374" y="-306"/>
+		</transition>
+		<transition id="id38">
+			<source ref="id25"/>
+			<target ref="id27"/>
+			<label kind="guard" x="-119" y="8">!frogAlive &amp;&amp; !gameOver</label>
+		</transition>
+		<transition id="id39">
+			<source ref="id25"/>
+			<target ref="id28"/>
+			<label kind="guard" x="-501" y="8">!frogAlive &amp;&amp; gameOver</label>
+			<nail x="-331" y="34"/>
+			<nail x="-323" y="34"/>
+		</transition>
+		<transition id="id40">
+			<source ref="id27"/>
+			<target ref="id24"/>
+			<label kind="assignment" x="-204" y="76">respawn(), sc=0</label>
+		</transition>
+		<transition id="id41">
+			<source ref="id25"/>
+			<target ref="id27"/>
+			<label kind="guard" x="59" y="42">tc==tout() &amp;&amp; frogAlive &amp;&amp; !gameOver &amp;&amp; lives &gt; 1</label>
+			<label kind="assignment" x="212" y="59">killByTimeout()</label>
+			<nail x="391" y="59"/>
+		</transition>
+		<transition id="id42">
+			<source ref="id25"/>
+			<target ref="id28"/>
+			<label kind="guard" x="-875" y="8">tc==tout() &amp;&amp; frogAlive &amp;&amp; lives &lt;= 1</label>
+			<label kind="assignment" x="-816" y="42">killByTimeout()</label>
+			<nail x="-824" y="-221"/>
+			<nail x="-782" y="34"/>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">FroggerAltSMC</name>
+		<declaration>
+clock sc; clock mc; clock tc;
+/**
+ * inWormhole - Check whether the frog is riding a float that is currently
+ * in the OffMap state (traversing the "wormhole" wrap).
+ * While in the wormhole the frog cannot move; it must wait for the float
+ * to re-enter the map.
+ * @return true if frogRide &gt;= 0 and fOff[frogRide] is true.
+ */
+bool inWormhole(){return (frogRide&gt;=0 &amp;&amp; fOff[frogRide]);}
+bool canUp(){
+    int ny=frogY+1;
+    if(ny&gt;=H) return false;
+    if(ny==12 &amp;&amp; !isBay(frogX)) return false;
+    return true;
+}
+bool canDown(){return (frogY&gt;0);}
+bool canLeft(){return (frogX&gt;0);}
+bool canRight(){return (frogX&lt;W-1);}
+void doMove(int dx, int dy){
+    int nx; int ny; int b; int f;
+    nx=frogX+dx; ny=frogY+dy;
+    if(nx&lt;0||nx&gt;=W||ny&lt;0||ny&gt;=H) return;
+    frogX=nx; frogY=ny; frogRide=-1;
+    if(dy==1){score++;}
+    if(ny==12 &amp;&amp; isBay(nx)){
+        b=getBay(nx);
+        if(b&gt;=0 &amp;&amp; !bayOcc[b]){reachBay(b); return;}
+        else{killByWater(); return;}
+    }
+    if(ny&gt;=7 &amp;&amp; ny&lt;=11){
+        f=fltAt(nx,ny);
+        if(f&gt;=0 &amp;&amp; fltSafe(f)){frogRide=f;}
+        else{killByWater(); return;}
+    }
+    if(ny&gt;=1 &amp;&amp; ny&lt;=5){
+        if(vehAt(nx,ny)){killByVehicle(); return;}
+    }
+}
+</declaration>
+		<location id="id43" x="-510" y="-102">
+			<name x="-540" y="-136">Disabled</name>
+			<committed/>
+		</location>
+		<location id="id44" x="-306" y="-102">
+			<name x="-316" y="-136">Spawn</name>
+			<label kind="invariant" x="-374" y="-85">sc &lt;= SPAWN_DLY</label>
+		</location>
+		<location id="id45" x="-34" y="-102">
+			<name x="-44" y="-136">Active</name>
+			<label kind="invariant" x="-85" y="-85">tc &lt;= tout() &amp;&amp; mc &lt;= MOVE_DLY</label>
+		</location>
+		<location id="id46" x="-34" y="-238">
+			<name x="-8" y="-255">Choose</name>
+			<urgent/>
+		</location>
+		<location id="id47" x="-34" y="102">
+			<name x="-44" y="119">Dead</name>
+			<committed/>
+		</location>
+		<location id="id48" x="-306" y="102">
+			<name x="-316" y="119">Over</name>
+		</location>
+		<init ref="id43"/>
+		<transition id="id49">
+			<source ref="id43"/>
+			<target ref="id44"/>
+			<label kind="guard" x="-442" y="-119">STRATEGY == 2</label>
+			<label kind="assignment" x="-442" y="-102">sc=0</label>
+		</transition>
+		<transition id="id50">
+			<source ref="id43"/>
+			<target ref="id48"/>
+			<label kind="guard" x="-442" y="-85">STRATEGY != 2</label>
+		</transition>
+		<transition id="id51">
+			<source ref="id44"/>
+			<target ref="id45"/>
+			<label kind="guard" x="-238" y="-119">sc==SPAWN_DLY</label>
+			<label kind="assignment" x="-238" y="-102">mc=0, tc=0</label>
+		</transition>
+		<transition id="id52">
+			<source ref="id45"/>
+			<target ref="id46"/>
+			<label kind="guard" x="-17" y="-187">mc &gt;= MOVE_DLY &amp;&amp; frogAlive &amp;&amp; !inWormhole()</label>
+		</transition>
+		<transition id="id53">
+			<source ref="id45"/>
+			<target ref="id45"/>
+			<label kind="guard" x="-340" y="-187">mc &gt;= MOVE_DLY &amp;&amp; frogAlive &amp;&amp; inWormhole()</label>
+			<label kind="assignment" x="-340" y="-170">mc=0</label>
+			<nail x="-102" y="-170"/>
+			<nail x="-102" y="-34"/>
+		</transition>
+		<transition id="id54">
+			<source ref="id46"/>
+			<target ref="id45"/>
+			<label kind="guard" x="68" y="-204">canUp()</label>
+			<label kind="assignment" x="68" y="-187">doMove(0,1), mc=0</label>
+			<label kind="probability" x="68" y="-170">2</label>
+			<nail x="51" y="-187"/>
+			<nail x="51" y="-153"/>
+		</transition>
+		<transition id="id55">
+			<source ref="id46"/>
+			<target ref="id45"/>
+			<label kind="guard" x="136" y="-238">canDown()</label>
+			<label kind="assignment" x="136" y="-221">doMove(0,-1), mc=0</label>
+			<label kind="probability" x="136" y="-204">0</label>
+			<nail x="119" y="-221"/>
+			<nail x="119" y="-119"/>
+		</transition>
+		<transition id="id56">
+			<source ref="id46"/>
+			<target ref="id45"/>
+			<label kind="guard" x="-272" y="-238">canLeft()</label>
+			<label kind="assignment" x="-272" y="-221">doMove(-1,0), mc=0</label>
+			<label kind="probability" x="-272" y="-204">4</label>
+			<nail x="-119" y="-221"/>
+			<nail x="-119" y="-119"/>
+		</transition>
+		<transition id="id57">
+			<source ref="id46"/>
+			<target ref="id45"/>
+			<label kind="guard" x="-408" y="-272">canRight()</label>
+			<label kind="assignment" x="-408" y="-255">doMove(1,0), mc=0</label>
+			<label kind="probability" x="-408" y="-238">4</label>
+			<nail x="-187" y="-255"/>
+			<nail x="-187" y="-102"/>
+		</transition>
+		<transition id="id58">
+			<source ref="id45"/>
+			<target ref="id47"/>
+			<label kind="guard" x="-17" y="-17">!frogAlive &amp;&amp; !gameOver</label>
+		</transition>
+		<transition id="id59">
+			<source ref="id45"/>
+			<target ref="id48"/>
+			<label kind="guard" x="-255" y="-17">!frogAlive &amp;&amp; gameOver</label>
+			<nail x="-170" y="0"/>
+			<nail x="-306" y="0"/>
+		</transition>
+		<transition id="id60">
+			<source ref="id47"/>
+			<target ref="id44"/>
+			<label kind="assignment" x="-255" y="68">respawn(), sc=0</label>
+		</transition>
+		<transition id="id61">
+			<source ref="id45"/>
+			<target ref="id47"/>
+			<label kind="guard" x="-204" y="34">tc==tout() &amp;&amp; frogAlive &amp;&amp; !gameOver &amp;&amp; lives &gt; 1</label>
+			<label kind="assignment" x="-204" y="85">killByTimeout()</label>
+			<nail x="-119" y="51"/>
+		</transition>
+		<transition id="id62">
+			<source ref="id45"/>
+			<target ref="id48"/>
+			<label kind="guard" x="-374" y="34">tc==tout() &amp;&amp; frogAlive &amp;&amp; lives &lt;= 1</label>
+			<label kind="assignment" x="-374" y="68">killByTimeout()</label>
+			<nail x="-204" y="34"/>
+			<nail x="-306" y="34"/>
+		</transition>
+	</template>
+	<template>
+		<name x="5" y="5">Init</name>
+		<location id="id63" x="-102" y="-68">
+			<name x="-112" y="-102">S0</name>
+			<committed/>
+		</location>
+		<location id="id64" x="68" y="-68">
+			<name x="58" y="-102">Done</name>
+		</location>
+		<init ref="id63"/>
+		<transition id="id65">
+			<source ref="id63"/>
+			<target ref="id64"/>
+			<label kind="assignment" x="-34" y="-51">initGame()</label>
+		</transition>
+	</template>
+	<system>
+/* Single system declaration — no switching needed.
+ * Change STRATEGY in Global Declarations:
+ *   1 = Baseline FroggerSMC   (use for SMC Q-I through Q-VII)
+ *   2 = Cautious FroggerAltSMC (use for Alt Q-I through Alt Q-VII)
+ */
+v0=Vehicle(0); v1=Vehicle(1); v2=Vehicle(2); v3=Vehicle(3);
+v4=Vehicle(4); v5=Vehicle(5); v6=Vehicle(6); v7=Vehicle(7);
+v8=Vehicle(8);
+tv0=TruckVehicle(9); tv1=TruckVehicle(10);
+f0=Flt(0); f1=Flt(1); f2=Flt(2); f3=Flt(3);
+f4=Flt(4); f5=Flt(5); f6=Flt(6); f7=Flt(7);
+f8=Flt(8); f9=Flt(9); f10=Flt(10); f11=Flt(11);
+f12=Flt(12); f13=Flt(13); f14=Flt(14); f15=Flt(15);
+f16=Flt(16); f17=Flt(17);
+d0=Diver(5); d1=Diver(6); d2=Diver(7);
+d3=Diver(14); d4=Diver(15);
+frogA=FroggerSMC();
+frogB=FroggerAltSMC();
+ini=Init();
+system v0,v1,v2,v3,v4,v5,v6,v7,v8,tv0,tv1,
+       f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,
+       d0,d1,d2,d3,d4,frogA,frogB,ini;
+</system>
+	<queries>
+		<query>
+			<formula>Pr[&lt;=1000] (&lt;&gt; levelsCompleted &gt;= 1 &amp;&amp; score &gt;= 200)</formula>
+			<comment>Baseline Q-I - Pr of completing level 1 with score&gt;=200 within 1000 t.u. [Strategy A: FroggerSMC]</comment>
+			<result outcome="success" type="interval" value="≤ 0.0499441 (95% CI)" timestamp="2026-05-16 16:15:19 +0200">
+				<details>≤ 0.0499441 (95% CI)</details>
+			</result>
+		</query>
+		<query>
+			<formula>Pr[&lt;=300] (&lt;&gt; baysFilled &gt;= 1)</formula>
+			<comment>Baseline Q-II - Pr of reaching a bay within 30s [Strategy A: FroggerSMC]</comment>
+			<result outcome="success" type="interval" value="≤ 0.0499441 (95% CI)" timestamp="2026-05-16 16:15:27 +0200">
+				<details>≤ 0.0499441 (95% CI)</details>
+			</result>
+		</query>
+		<query>
+			<formula>Pr[&lt;=300] (&lt;&gt; deathsByVehicle &gt;= 1)</formula>
+			<comment>Baseline Q-III - Pr of vehicle death within 30s [Strategy A: FroggerSMC]</comment>
+			<result outcome="success" type="interval" value="≥ 0.950056 (95% CI)" timestamp="2026-05-16 16:15:33 +0200">
+				<details>≥ 0.950056 (95% CI)</details>
+				<plot title="Probability Density Distribution" xaxis="run duration in time" yaxis="probability density">
+					<series title="density" type="b(6.957147)" color="0x0000ff" encoding="csv">23.0,0.03194157466536566
+29.957146745278607,0.04192331674829242
+36.91429349055721,0.03393792308195101
+43.87144023583581,0.013974438916097474
+50.82858698111442,0.003992696833170707
+57.785733726393026,0.003992696833170707
+64.74288047167163,0.007985393666341415
+71.70002721695023,0.0019963484165853537
+78.65717396222884,0.003992696833170707
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">39.624927182223445,0.0
+39.624927182223445,0.04192331674829243
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=6.9571, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 85.61]
+Mean estimate of displayed sample: 39.62 ± 3.419 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Density Confidence Intervals" xaxis="run duration in time" yaxis="probability density">
+					<series title="upper limit" type="b(6.957147)" color="0xa0a0ff" encoding="csv">23.0,0.3356366278546927
+29.957146745278607,0.4106671547544018
+36.91429349055721,0.3509000340129239
+43.87144023583581,0.19011034044555922
+50.82858698111442,0.09676728911341523
+57.785733726393026,0.09676728911341523
+64.74288047167163,0.13617864931292403
+71.70002721695023,0.07497131085391912
+78.65717396222884,0.09676728911341523
+					</series>
+					<series title="lower limit" type="b(6.957147)" color="0x0000ff" encoding="csv">23.0,0.1326823847878405
+29.957146745278607,0.19045329824006668
+36.91429349055721,0.14396606364540726
+43.87144023583581,0.039989500933602505
+50.82858698111442,0.0033819003261732383
+57.785733726393026,0.0033819003261732383
+64.74288047167163,0.015342537111130598
+71.70002721695023,3.515744052335976E-4
+78.65717396222884,0.0033819003261732383
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">39.624927182223445,0.0
+39.624927182223445,0.05902810013790449
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=6.9571, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 85.61]
+Mean estimate of displayed sample: 39.62 ± 3.419 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Distribution" xaxis="run duration in time" yaxis="probability">
+					<series title="probability" type="b(6.957147)" color="0x0000ff" encoding="csv">23.0,0.2222222222222222
+29.957146745278607,0.2916666666666667
+36.91429349055721,0.2361111111111111
+43.87144023583581,0.09722222222222222
+50.82858698111442,0.027777777777777776
+57.785733726393026,0.027777777777777776
+64.74288047167163,0.05555555555555555
+71.70002721695023,0.013888888888888888
+78.65717396222884,0.027777777777777776
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">39.624927182223445,0.0
+39.624927182223445,0.2916666666666667
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=6.9571, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 85.61]
+Mean estimate of displayed sample: 39.62 ± 3.419 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Confidence Intervals" xaxis="run duration in time" yaxis="probability">
+					<series title="upper limit" type="b(6.957147)" color="0xa0a0ff" encoding="csv">23.0,0.3356366278546927
+29.957146745278607,0.4106671547544018
+36.91429349055721,0.3509000340129239
+43.87144023583581,0.19011034044555922
+50.82858698111442,0.09676728911341523
+57.785733726393026,0.09676728911341523
+64.74288047167163,0.13617864931292403
+71.70002721695023,0.07497131085391912
+78.65717396222884,0.09676728911341523
+					</series>
+					<series title="lower limit" type="b(6.957147)" color="0x0000ff" encoding="csv">23.0,0.1326823847878405
+29.957146745278607,0.19045329824006668
+36.91429349055721,0.14396606364540726
+43.87144023583581,0.039989500933602505
+50.82858698111442,0.0033819003261732383
+57.785733726393026,0.0033819003261732383
+64.74288047167163,0.015342537111130598
+71.70002721695023,3.515744052335976E-4
+78.65717396222884,0.0033819003261732383
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">39.624927182223445,0.0
+39.624927182223445,0.4106671547544018
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=6.9571, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 85.61]
+Mean estimate of displayed sample: 39.62 ± 3.419 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Distribution" xaxis="run duration in time" yaxis="probability">
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">23.0,0.0
+29.957146745278607,0.2222222222222222
+36.91429349055721,0.5138888888888888
+43.87144023583581,0.75
+50.82858698111442,0.8472222222222222
+57.785733726393026,0.875
+64.74288047167163,0.9027777777777778
+71.70002721695023,0.9583333333333334
+78.65717396222884,0.9722222222222222
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">39.624927182223445,0.0
+39.624927182223445,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=6.9571, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 85.61]
+Mean estimate of displayed sample: 39.62 ± 3.419 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Confidence Intervals" xaxis="run duration in time" yaxis="probability">
+					<series title="upper limit" type="k" color="0x0000dd" encoding="csv">23.0,0.04994408370585468
+29.957146745278607,0.3356366278546927
+36.91429349055721,0.6334997211807669
+43.87144023583581,0.844607342645625
+50.82858698111442,0.9211880368120583
+57.785733726393026,0.9412166829434396
+64.74288047167163,0.9600104990663975
+71.70002721695023,0.9913235026836562
+78.65717396222884,0.9966180996738268
+					</series>
+					<series title="lower limit" type="k" color="0xdd0000" encoding="csv">23.0,0.0
+29.957146745278607,0.1326823847878405
+36.91429349055721,0.393100046479662
+43.87144023583581,0.6339719278620991
+50.82858698111442,0.7430598767517219
+57.785733726393026,0.7759280642567467
+64.74288047167163,0.8098896595544408
+71.70002721695023,0.8830251801740586
+78.65717396222884,0.9032327108865847
+					</series>
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">23.0,0.0
+29.957146745278607,0.2222222222222222
+36.91429349055721,0.5138888888888888
+43.87144023583581,0.75
+50.82858698111442,0.8472222222222222
+57.785733726393026,0.875
+64.74288047167163,0.9027777777777778
+71.70002721695023,0.9583333333333334
+78.65717396222884,0.9722222222222222
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">39.624927182223445,0.0
+39.624927182223445,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=6.9571, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 85.61]
+Mean estimate of displayed sample: 39.62 ± 3.419 (95% CI)</comment>
+				</plot>
+				<plot title="Frequency Histogram" xaxis="run duration in time" yaxis="count">
+					<series title="count" type="b(6.957147)" color="0x0000ff" encoding="csv">23.0,16.0
+29.957146745278607,21.0
+36.91429349055721,17.0
+43.87144023583581,7.0
+50.82858698111442,2.0
+57.785733726393026,2.0
+64.74288047167163,4.0
+71.70002721695023,1.0
+78.65717396222884,2.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">39.624927182223445,0.0
+39.624927182223445,21.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=6.9571, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 85.61]
+Mean estimate of displayed sample: 39.62 ± 3.419 (95% CI)</comment>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>Pr[&lt;=300] (&lt;&gt; deathsByWater &gt;= 1)</formula>
+			<comment>Baseline Q-IV - Pr of drowning within 30s [Strategy A: FroggerSMC]</comment>
+			<result outcome="success" type="quantity" value="0.19289 ± 0.0467016 (95% CI)" timestamp="2026-05-16 16:15:43 +0200">
+				<details>0.19289 ± 0.0467016 (95% CI)</details>
+				<plot title="Probability Density Distribution" xaxis="run duration in time" yaxis="probability density">
+					<series title="density" type="b(25.103478)" color="0x0000ff" encoding="csv">33.0,8.241748643203191E-4
+58.10347751199152,8.241748643203191E-4
+83.20695502398304,2.747249547734397E-4
+108.31043253597457,0.0013736247738671986
+133.41391004796608,0.001923074683414078
+158.5173875599576,0.0012362622964804787
+183.62086507194914,5.494499095468794E-4
+208.72434258394065,5.494499095468794E-4
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">133.33691321546877,0.0
+133.33691321546877,0.0019230746834140778
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=25.103, bucket count=8
+Runs: 290 in total, 55 (18.966%) displayed, 235 (81.034%) remaining
+Span of displayed sample: [33, 233.8]
+Mean estimate of displayed sample: 133.3 ± 13.94 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Density Confidence Intervals" xaxis="run duration in time" yaxis="probability density">
+					<series title="upper limit" type="b(25.103478)" color="0xa0a0ff" encoding="csv">33.0,0.044486419654588286
+58.10347751199152,0.044486419654588286
+83.20695502398304,0.024689306985966886
+108.31043253597457,0.0624991619420503
+133.41391004796608,0.07967285499167423
+158.5173875599576,0.05809365144223042
+183.62086507194914,0.03493732580935614
+208.72434258394065,0.03493732580935614
+					</series>
+					<series title="lower limit" type="b(25.103478)" color="0x0000ff" encoding="csv">33.0,0.00762968531200023
+58.10347751199152,0.00762968531200023
+83.20695502398304,8.362983594478565E-4
+108.31043253597457,0.016657384170729
+133.41391004796608,0.026640815708513777
+158.5173875599576,0.014287199541968035
+183.62086507194914,0.003770604172023294
+208.72434258394065,0.003770604172023294
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">133.33691321546877,0.0
+133.33691321546877,0.0031737776152174855
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=25.103, bucket count=8
+Runs: 290 in total, 55 (18.966%) displayed, 235 (81.034%) remaining
+Span of displayed sample: [33, 233.8]
+Mean estimate of displayed sample: 133.3 ± 13.94 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Distribution" xaxis="run duration in time" yaxis="probability">
+					<series title="probability" type="b(25.103478)" color="0x0000ff" encoding="csv">33.0,0.020689655172413793
+58.10347751199152,0.020689655172413793
+83.20695502398304,0.006896551724137931
+108.31043253597457,0.034482758620689655
+133.41391004796608,0.04827586206896552
+158.5173875599576,0.03103448275862069
+183.62086507194914,0.013793103448275862
+208.72434258394065,0.013793103448275862
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">133.33691321546877,0.0
+133.33691321546877,0.04827586206896552
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=25.103, bucket count=8
+Runs: 290 in total, 55 (18.966%) displayed, 235 (81.034%) remaining
+Span of displayed sample: [33, 233.8]
+Mean estimate of displayed sample: 133.3 ± 13.94 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Confidence Intervals" xaxis="run duration in time" yaxis="probability">
+					<series title="upper limit" type="b(25.103478)" color="0xa0a0ff" encoding="csv">33.0,0.044486419654588286
+58.10347751199152,0.044486419654588286
+83.20695502398304,0.024689306985966886
+108.31043253597457,0.0624991619420503
+133.41391004796608,0.07967285499167423
+158.5173875599576,0.05809365144223042
+183.62086507194914,0.03493732580935614
+208.72434258394065,0.03493732580935614
+					</series>
+					<series title="lower limit" type="b(25.103478)" color="0x0000ff" encoding="csv">33.0,0.00762968531200023
+58.10347751199152,0.00762968531200023
+83.20695502398304,8.362983594478565E-4
+108.31043253597457,0.016657384170729
+133.41391004796608,0.026640815708513777
+158.5173875599576,0.014287199541968035
+183.62086507194914,0.003770604172023294
+208.72434258394065,0.003770604172023294
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">133.33691321546877,0.0
+133.33691321546877,0.07967285499167423
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=25.103, bucket count=8
+Runs: 290 in total, 55 (18.966%) displayed, 235 (81.034%) remaining
+Span of displayed sample: [33, 233.8]
+Mean estimate of displayed sample: 133.3 ± 13.94 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Distribution" xaxis="run duration in time" yaxis="probability">
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">33.0,0.0
+58.10347751199152,0.020689655172413793
+83.20695502398304,0.041379310344827586
+108.31043253597457,0.04827586206896552
+133.41391004796608,0.08275862068965517
+158.5173875599576,0.1310344827586207
+183.62086507194914,0.16206896551724137
+208.72434258394065,0.17586206896551723
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">133.33691321546877,0.0
+133.33691321546877,0.18965517241379315
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=25.103, bucket count=8
+Runs: 290 in total, 55 (18.966%) displayed, 235 (81.034%) remaining
+Span of displayed sample: [33, 233.8]
+Mean estimate of displayed sample: 133.3 ± 13.94 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Confidence Intervals" xaxis="run duration in time" yaxis="probability">
+					<series title="upper limit" type="k" color="0x0000dd" encoding="csv">33.0,0.012639713241312382
+58.10347751199152,0.044486419654588286
+83.20695502398304,0.07116521753920577
+108.31043253597457,0.07967285499167423
+133.41391004796608,0.12063594401517282
+158.5173875599576,0.17539314537588793
+183.62086507194914,0.2096240839426524
+208.72434258394065,0.2246561311325175
+					</series>
+					<series title="lower limit" type="k" color="0xdd0000" encoding="csv">33.0,0.0
+58.10347751199152,0.00762968531200023
+83.20695502398304,0.021561172033697125
+108.31043253597457,0.026640815708513777
+133.41391004796608,0.05374399142449121
+158.5173875599576,0.09442313254935587
+183.62086507194914,0.12157820374535029
+208.72434258394065,0.13383353349444094
+					</series>
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">33.0,0.0
+58.10347751199152,0.020689655172413793
+83.20695502398304,0.041379310344827586
+108.31043253597457,0.04827586206896552
+133.41391004796608,0.08275862068965517
+158.5173875599576,0.1310344827586207
+183.62086507194914,0.16206896551724137
+208.72434258394065,0.17586206896551723
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">133.33691321546877,0.0
+133.33691321546877,0.18965517241379315
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=25.103, bucket count=8
+Runs: 290 in total, 55 (18.966%) displayed, 235 (81.034%) remaining
+Span of displayed sample: [33, 233.8]
+Mean estimate of displayed sample: 133.3 ± 13.94 (95% CI)</comment>
+				</plot>
+				<plot title="Frequency Histogram" xaxis="run duration in time" yaxis="count">
+					<series title="count" type="b(25.103478)" color="0x0000ff" encoding="csv">33.0,6.0
+58.10347751199152,6.0
+83.20695502398304,2.0
+108.31043253597457,10.0
+133.41391004796608,14.0
+158.5173875599576,9.0
+183.62086507194914,4.0
+208.72434258394065,4.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">133.33691321546877,0.0
+133.33691321546877,14.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=25.103, bucket count=8
+Runs: 290 in total, 55 (18.966%) displayed, 235 (81.034%) remaining
+Span of displayed sample: [33, 233.8]
+Mean estimate of displayed sample: 133.3 ± 13.94 (95% CI)</comment>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>E[&lt;=3000; 100] (max: score)</formula>
+			<comment>Baseline Q-V - Expected max score within 5min [Strategy A: FroggerSMC]</comment>
+			<result outcome="success" type="quantity" value="21.69 ± 1.12481 (95% CI)" timestamp="2026-05-16 16:16:11 +0200">
+				<details>21.69 ± 1.12481 (95% CI)</details>
+				<plot title="Probability Density Distribution" xaxis="max: score" yaxis="probability density">
+					<series title="density" type="b(3.000000)" color="0x0000ff" encoding="csv">9.0,0.013333333333333334
+12.0,0.016666666666666666
+15.0,0.05333333333333334
+18.0,0.07
+21.0,0.05333333333333334
+24.0,0.05333333333333334
+27.0,0.05
+30.0,0.02
+33.0,0.0
+36.0,0.0
+39.0,0.0
+42.0,0.0033333333333333335
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">21.69,0.0
+21.69,0.06999999999999999
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=12
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [9, 42]
+Mean estimate of displayed sample: 21.69 ± 1.125 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Distribution" xaxis="max: score" yaxis="probability">
+					<series title="probability" type="b(3.000000)" color="0x0000ff" encoding="csv">9.0,0.04
+12.0,0.05
+15.0,0.16
+18.0,0.21
+21.0,0.16
+24.0,0.16
+27.0,0.15
+30.0,0.06
+33.0,0.0
+36.0,0.0
+39.0,0.0
+42.0,0.01
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">21.69,0.0
+21.69,0.21
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=12
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [9, 42]
+Mean estimate of displayed sample: 21.69 ± 1.125 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Distribution" xaxis="max: score" yaxis="probability">
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">9.0,0.0
+12.0,0.04
+15.0,0.09
+18.0,0.25
+21.0,0.46
+24.0,0.62
+27.0,0.78
+30.0,0.93
+33.0,0.99
+36.0,0.99
+39.0,0.99
+42.0,0.99
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">21.69,0.0
+21.69,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=12
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [9, 42]
+Mean estimate of displayed sample: 21.69 ± 1.125 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Confidence Intervals" xaxis="max: score" yaxis="probability">
+					<series title="upper limit" type="k" color="0x0000dd" encoding="csv">9.0,0.03621669264517642
+12.0,0.09925715671265992
+15.0,0.16398225502963523
+18.0,0.34655249575880825
+21.0,0.5625884201335287
+24.0,0.7152325238585205
+27.0,0.8566964232501856
+30.0,0.9713947110925613
+33.0,0.9997468539670226
+36.0,0.9997468539670226
+39.0,0.9997468539670226
+42.0,0.9997468539670226
+					</series>
+					<series title="lower limit" type="k" color="0xdd0000" encoding="csv">9.0,0.0
+12.0,0.011004493986188203
+15.0,0.04198359562839223
+18.0,0.16877973809934185
+21.0,0.35984335297941195
+24.0,0.5174606942491933
+27.0,0.6860803462136822
+30.0,0.8610802715441427
+33.0,0.9455406146079194
+36.0,0.9455406146079194
+39.0,0.9455406146079194
+42.0,0.9455406146079194
+					</series>
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">9.0,0.0
+12.0,0.04
+15.0,0.09
+18.0,0.25
+21.0,0.46
+24.0,0.62
+27.0,0.78
+30.0,0.93
+33.0,0.99
+36.0,0.99
+39.0,0.99
+42.0,0.99
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">21.69,0.0
+21.69,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=12
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [9, 42]
+Mean estimate of displayed sample: 21.69 ± 1.125 (95% CI)</comment>
+				</plot>
+				<plot title="Frequency Histogram" xaxis="max: score" yaxis="count">
+					<series title="count" type="b(3.000000)" color="0x0000ff" encoding="csv">9.0,4.0
+12.0,5.0
+15.0,16.0
+18.0,21.0
+21.0,16.0
+24.0,16.0
+27.0,15.0
+30.0,6.0
+33.0,0.0
+36.0,0.0
+39.0,0.0
+42.0,1.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">21.69,0.0
+21.69,21.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=12
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [9, 42]
+Mean estimate of displayed sample: 21.69 ± 1.125 (95% CI)</comment>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>E[&lt;=3000; 100] (max: totalDeaths)</formula>
+			<comment>Baseline Q-VI - Expected max deaths within 5min [Strategy A: FroggerSMC]</comment>
+			<result outcome="success" type="quantity" value="≈ 5" timestamp="2026-05-16 16:16:40 +0200">
+				<details>≈ 5</details>
+				<plot title="Probability Density Distribution" xaxis="max: totalDeaths" yaxis="probability density">
+					<series title="density" type="b(1.000000)" color="0x0000ff" encoding="csv">5.0,1.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+				<plot title="Probability Distribution" xaxis="max: totalDeaths" yaxis="probability">
+					<series title="probability" type="b(1.000000)" color="0x0000ff" encoding="csv">5.0,1.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+				<plot title="Cumulative Probability Distribution" xaxis="max: totalDeaths" yaxis="probability">
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">5.0,0.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+				<plot title="Cumulative Probability Confidence Intervals" xaxis="max: totalDeaths" yaxis="probability">
+					<series title="upper limit" type="k" color="0x0000dd" encoding="csv">5.0,0.03621669264517642
+					</series>
+					<series title="lower limit" type="k" color="0xdd0000" encoding="csv">5.0,0.0
+					</series>
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">5.0,0.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+				<plot title="Frequency Histogram" xaxis="max: totalDeaths" yaxis="count">
+					<series title="count" type="b(1.000000)" color="0x0000ff" encoding="csv">5.0,100.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,100.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>simulate[&lt;=600; 10] { frogY, lives, score }</formula>
+			<comment>Baseline Q-VII - Simulate 10 runs of 60s [Strategy A: FroggerSMC]</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 16:16:49 +0200">
+				<plot title="Simulations (10)" xaxis="time" yaxis="value">
+					<series title="frogY" type="l" color="0xff0000" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+24.0,1.0
+24.0,0.0
+27.0,0.0
+27.0,1.0
+28.0,1.0
+28.0,0.0
+30.0,0.0
+30.0,1.0
+31.0,1.0
+31.0,0.0
+32.0,0.0
+32.0,1.0
+33.0,1.0
+33.0,0.0
+35.0,0.0
+35.0,1.0
+36.0,1.0
+36.0,0.0
+37.0,0.0
+37.0,1.0
+38.0,1.0
+38.0,2.0
+44.0,2.0
+44.0,1.0
+45.0,1.0
+45.0,2.0
+47.0,2.0
+47.0,1.0
+49.80221157241613,1.0
+49.80221157241613,0.0
+72.80221157241613,0.0
+72.80221157241613,1.0
+73.80221157241613,1.0
+73.80221157241613,0.0
+74.80221157241613,0.0
+74.80221157241613,1.0
+76.2442672539843,1.0
+76.2442672539843,0.0
+97.24426725398432,0.0
+97.24426725398432,1.0
+98.24426725398432,1.0
+98.24426725398432,2.0
+99.24426725398432,2.0
+99.24426725398432,1.0
+101.2442672539843,1.0
+101.2442672539843,0.0
+102.24426725398432,0.0
+102.24426725398432,1.0
+105.2442672539843,1.0
+105.2442672539843,0.0
+109.24426725398432,0.0
+109.24426725398432,1.0
+113.24426725398432,1.0
+113.24426725398432,0.0
+114.24426725398432,0.0
+114.24426725398432,1.0
+114.5488896943504,1.0
+114.5488896943504,0.0
+135.5488896943504,0.0
+135.5488896943504,1.0
+137.5488896943504,1.0
+137.5488896943504,2.0
+138.5488896943504,2.0
+138.5488896943504,3.0
+139.5488896943504,3.0
+139.5488896943504,4.0
+140.5488896943504,4.0
+140.5488896943504,3.0
+142.5488896943504,3.0
+142.5488896943504,2.0
+146.5488896943504,2.0
+146.5488896943504,3.0
+147.73490432657917,3.0
+147.73490432657917,0.0
+168.73490432657914,0.0
+168.73490432657914,1.0
+176.73490432657914,1.0
+176.73490432657914,0.0
+177.73490432657914,0.0
+177.73490432657914,1.0
+600.000002,1.0
+					</series>
+					<series title="" type="l" color="0xff0909" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+24.0,1.0
+24.0,2.0
+26.0,2.0
+26.0,3.0
+27.0,3.0
+27.0,2.0
+28.0,2.0
+28.0,3.0
+30.0,3.0
+30.0,4.0
+32.0,4.0
+32.0,3.0
+33.0,3.0
+33.0,4.0
+35.0,4.0
+35.0,5.0
+36.407285045133904,5.0
+36.407285045133904,0.0
+57.407285045133904,0.0
+57.407285045133904,1.0
+58.407285045133904,1.0
+58.407285045133904,0.0
+60.407285045133904,0.0
+60.407285045133904,1.0
+63.40728504513391,1.0
+63.40728504513391,0.0
+66.4072850451339,0.0
+66.4072850451339,1.0
+71.40728504513389,1.0
+71.40728504513389,0.0
+73.4072850451339,0.0
+73.4072850451339,1.0
+77.32428234375674,1.0
+77.32428234375674,0.0
+108.32428234375675,0.0
+108.32428234375675,1.0
+110.32428234375674,1.0
+110.32428234375674,2.0
+114.32428234375674,2.0
+114.32428234375674,1.0
+115.32428234375674,1.0
+115.32428234375674,2.0
+117.32428234375674,2.0
+117.32428234375674,1.0
+120.32428234375674,1.0
+120.32428234375674,2.0
+121.32428234375674,2.0
+121.32428234375674,1.0
+131.32428234375675,1.0
+131.32428234375675,2.0
+133.32428234375675,2.0
+133.32428234375675,3.0
+135.32428234375672,3.0
+135.32428234375672,2.0
+136.32428234375675,2.0
+136.32428234375675,3.0
+138.32428234375675,3.0
+138.32428234375675,4.0
+140.32428234375675,4.0
+140.32428234375675,3.0
+141.32428234375675,3.0
+141.32428234375675,4.0
+142.32428234375675,4.0
+142.32428234375675,3.0
+149.32428234375675,3.0
+149.32428234375675,4.0
+153.32428234375675,4.0
+153.32428234375675,5.0
+155.32428234375675,5.0
+155.32428234375675,4.0
+156.32428234375675,4.0
+156.32428234375675,5.0
+158.32428234375675,5.0
+158.32428234375675,4.0
+160.32428234375672,4.0
+160.32428234375672,3.0
+166.32428234375675,3.0
+166.32428234375675,2.0
+167.32428234375675,2.0
+167.32428234375675,1.0
+168.32428234375675,1.0
+168.32428234375675,2.0
+179.32428234375675,2.0
+179.32428234375675,3.0
+180.32428234375672,3.0
+180.32428234375672,2.0
+182.32428234375675,2.0
+182.32428234375675,3.0
+185.32428234375675,3.0
+185.32428234375675,2.0
+186.32428234375675,2.0
+186.32428234375675,3.0
+187.32428234375675,3.0
+187.32428234375675,2.0
+193.32428234375675,2.0
+193.32428234375675,3.0
+194.32428234375675,3.0
+194.32428234375675,2.0
+196.32428234375675,2.0
+196.32428234375675,3.0
+197.32428234375675,3.0
+197.32428234375675,2.0
+198.32428234375675,2.0
+198.32428234375675,3.0
+200.32428234375675,3.0
+200.32428234375675,4.0
+201.32428234375675,4.0
+201.32428234375675,5.0
+203.32428234375675,5.0
+203.32428234375675,6.0
+204.32428234375675,6.0
+204.32428234375675,5.0
+205.32428234375672,5.0
+205.32428234375672,4.0
+206.32428234375675,4.0
+206.32428234375675,5.0
+208.32428234375675,5.0
+208.32428234375675,4.0
+209.32428234375675,4.0
+209.32428234375675,3.0
+213.32428234375675,3.0
+213.32428234375675,4.0
+216.32428234375675,4.0
+216.32428234375675,3.0
+217.32428234375675,3.0
+217.32428234375675,4.0
+218.32428234375675,4.0
+218.32428234375675,3.0
+219.32428234375675,3.0
+219.32428234375675,4.0
+220.09947563196758,4.0
+220.09947563196758,0.0
+241.09947563196758,0.0
+241.09947563196758,1.0
+242.09947563196758,1.0
+242.09947563196758,0.0
+246.09947563196758,0.0
+246.09947563196758,1.0
+246.9421715107862,1.0
+246.9421715107862,0.0
+272.94217151078624,0.0
+272.94217151078624,1.0
+273.94217151078624,1.0
+273.94217151078624,2.0
+274.94217151078624,2.0
+274.94217151078624,3.0
+277.94217151078624,3.0
+277.94217151078624,4.0
+279.94217151078624,4.0
+279.94217151078624,5.0
+280.9421715107862,5.0
+280.9421715107862,6.0
+281.9421715107862,6.0
+281.9421715107862,5.0
+282.94217151078624,5.0
+282.94217151078624,6.0
+283.94217151078624,6.0
+283.94217151078624,7.0
+600.000002,7.0
+					</series>
+					<series title="" type="l" color="0xff1212" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+23.0,1.0
+23.0,0.0
+27.0,0.0
+27.0,1.0
+28.0,1.0
+28.0,2.0
+35.0,2.0
+35.0,1.0
+36.0,1.0
+36.0,2.0
+38.0,2.0
+38.0,1.0
+39.76951143145561,1.0
+39.76951143145561,0.0
+62.76951143145561,0.0
+62.76951143145561,1.0
+63.76951143145562,1.0
+63.76951143145562,0.0
+70.76951143145561,0.0
+70.76951143145561,1.0
+71.76951143145561,1.0
+71.76951143145561,0.0
+74.76951143145561,0.0
+74.76951143145561,1.0
+76.76951143145561,1.0
+76.76951143145561,0.0
+77.76951143145561,0.0
+77.76951143145561,1.0
+78.76951143145561,1.0
+78.76951143145561,0.0
+80.76951143145561,0.0
+80.76951143145561,1.0
+82.76951143145561,1.0
+82.76951143145561,2.0
+83.76951143145561,2.0
+83.76951143145561,3.0
+84.29518995242307,3.0
+84.29518995242307,0.0
+108.29518995242307,0.0
+108.29518995242307,1.0
+110.29518995242307,1.0
+110.29518995242307,0.0
+113.29518995242307,0.0
+113.29518995242307,1.0
+116.29518995242307,1.0
+116.29518995242307,0.0
+118.29518995242307,0.0
+118.29518995242307,1.0
+121.29518995242307,1.0
+121.29518995242307,2.0
+122.29518995242307,2.0
+122.29518995242307,1.0
+123.29518995242307,1.0
+123.29518995242307,2.0
+125.29518995242307,2.0
+125.29518995242307,3.0
+126.29518995242307,3.0
+126.29518995242307,2.0
+128.2951899524231,2.0
+128.2951899524231,3.0
+129.4218664145481,3.0
+129.4218664145481,0.0
+155.4218664145481,0.0
+155.4218664145481,1.0
+156.4218664145481,1.0
+156.4218664145481,2.0
+158.4218664145481,2.0
+158.4218664145481,1.0
+159.4218664145481,1.0
+159.4218664145481,0.0
+161.4218664145481,0.0
+161.4218664145481,1.0
+164.4218664145481,1.0
+164.4218664145481,2.0
+165.4218664145481,2.0
+165.4218664145481,3.0
+166.4218664145481,3.0
+166.45133318909558,4.0
+166.45133318909558,0.0
+191.45133318909558,0.0
+191.45133318909558,1.0
+193.45133318909558,1.0
+193.45133318909558,2.0
+194.45133318909558,2.0
+194.45133318909558,1.0
+195.45133318909558,1.0
+195.45133318909558,2.0
+197.45133318909558,2.0
+197.45133318909558,3.0
+600.000002,3.0
+					</series>
+					<series title="" type="l" color="0xff1b1b" encoding="csv">0.0,0.0
+22.0,0.0
+22.0,1.0
+25.0,1.0
+25.0,0.0
+31.0,0.0
+31.09388167434372,1.0
+31.09388167434372,0.0
+52.09388167434372,0.0
+52.09388167434372,1.0
+53.09388167434372,1.0
+53.09388167434372,2.0
+54.09388167434372,2.0
+54.09388167434372,3.0
+56.09388167434372,3.0
+56.09388167434372,4.0
+59.09388167434372,4.0
+59.09388167434372,3.0
+60.09388167434372,3.0
+60.09388167434372,2.0
+61.09388167434372,2.0
+61.09388167434372,1.0
+62.09388167434372,1.0
+62.09388167434372,0.0
+64.09388167434372,0.0
+64.09388167434372,1.0
+67.09388167434372,1.0
+67.09388167434372,2.0
+69.09388167434372,2.0
+69.09388167434372,1.0
+70.0202418868519,1.0
+70.0202418868519,0.0
+92.0202418868519,0.0
+92.0202418868519,1.0
+94.0202418868519,1.0
+94.0202418868519,2.0
+95.0202418868519,2.0
+95.0202418868519,1.0
+98.0202418868519,1.0
+98.0202418868519,2.0
+99.0202418868519,2.0
+99.0202418868519,3.0
+100.0202418868519,3.0
+100.0202418868519,4.0
+101.0202418868519,4.0
+101.0202418868519,3.0
+102.09141193633859,3.0
+102.09141193633859,0.0
+123.09141193633859,0.0
+123.09141193633859,1.0
+125.09141193633859,1.0
+125.09141193633859,2.0
+127.09141193633859,2.0
+127.09141193633859,3.0
+128.0914119363386,3.0
+128.0914119363386,2.0
+131.0914119363386,2.0
+131.0914119363386,3.0
+132.0914119363386,3.0
+132.0914119363386,2.0
+133.09141193633857,2.0
+133.09141193633857,3.0
+134.13339010626967,3.0
+134.13339010626967,0.0
+156.1333901062697,0.0
+156.1333901062697,1.0
+157.1333901062697,1.0
+157.1333901062697,0.0
+159.1333901062697,0.0
+159.1333901062697,1.0
+600.000002,1.0
+					</series>
+					<series title="" type="l" color="0xff2424" encoding="csv">0.0,0.0
+22.0,0.0
+22.0,1.0
+23.0,1.0
+23.0,2.0
+25.0,2.0
+25.0,3.0
+27.0,3.0
+27.0,2.0
+28.0,2.0
+28.0,3.0
+29.0,3.0
+29.0,2.0
+30.0,2.0
+30.0,1.0
+33.0,1.0
+33.0,2.0
+37.0,2.0
+37.0,3.0
+38.0,3.0
+38.0,4.0
+38.61120266839862,4.0
+38.61120266839862,0.0
+59.61120266839862,0.0
+59.61120266839862,1.0
+60.61120266839862,1.0
+60.61120266839862,0.0
+62.61120266839862,0.0
+62.61120266839862,1.0
+63.61120266839862,1.0
+63.61120266839862,0.0
+65.61120266839862,0.0
+65.61120266839862,1.0
+67.61120266839862,1.0
+67.61120266839862,0.0
+71.61120266839862,0.0
+71.61120266839862,1.0
+75.61120266839862,1.0
+75.61120266839862,0.0
+76.61120266839862,0.0
+76.61120266839862,1.0
+80.61120266839862,1.0
+80.61120266839862,2.0
+82.61120266839862,2.0
+82.61120266839862,3.0
+83.61120266839862,3.0
+83.61120266839862,4.0
+88.52252218217178,4.0
+88.52252218217178,0.0
+109.52252218217178,0.0
+109.52252218217178,1.0
+114.52252218217178,1.0
+114.52252218217178,2.0
+116.5225221821718,2.0
+116.5225221821718,1.0
+117.46908180912673,1.0
+117.46908180912673,0.0
+138.46908180912675,0.0
+138.46908180912675,1.0
+140.46908180912675,1.0
+140.46908180912675,0.0
+141.46908180912675,0.0
+141.46908180912675,1.0
+144.41771232395402,1.0
+144.41771232395402,0.0
+165.41771232395402,0.0
+165.41771232395402,1.0
+167.41771232395402,1.0
+167.41771232395402,2.0
+168.41771232395402,2.0
+168.41771232395402,1.0
+600.000002,1.0
+					</series>
+					<series title="" type="l" color="0xff2d2d" encoding="csv">0.0,0.0
+24.0,0.0
+24.0,1.0
+26.0,1.0
+26.0,0.0
+29.0,0.0
+29.0,1.0
+30.0,1.0
+30.0,0.0
+31.0,0.0
+31.0,1.0
+33.0,1.0
+33.0,2.0
+34.0,2.0
+34.0,1.0
+36.0,1.0
+36.0,0.0
+41.0,0.0
+41.0,1.0
+47.0,1.0
+47.0,0.0
+49.0,0.0
+49.0,1.0
+50.0,1.0
+50.0,2.0
+57.0,2.0
+57.0,3.0
+58.0,3.0
+58.0,4.0
+59.0,4.0
+59.0,3.0
+60.0,3.0
+60.0,2.0
+61.0,2.0
+61.0,1.0
+64.0,1.0
+64.0,0.0
+69.0,0.0
+69.0,1.0
+71.0,1.0
+71.0,2.0
+73.0,2.0
+73.0,1.0
+74.0,1.0
+74.0,0.0
+77.0,0.0
+77.0,1.0
+80.0,1.0
+80.0,2.0
+82.0,2.0
+82.0,1.0
+85.0,1.0
+85.0,0.0
+86.0,0.0
+86.0,1.0
+89.0,1.0
+89.0,2.0
+91.0,2.0
+91.0,1.0
+93.62427988252603,1.0
+93.62427988252603,0.0
+117.62427988252603,0.0
+117.62427988252603,1.0
+118.62427988252603,1.0
+118.62427988252603,2.0
+121.62427988252603,2.0
+121.62427988252603,1.0
+122.62427988252603,1.0
+122.62427988252603,0.0
+123.62427988252603,0.0
+123.62427988252603,1.0
+131.62427988252603,1.0
+131.62427988252603,2.0
+134.62427988252603,2.0
+134.62427988252603,3.0
+135.40879234312797,3.0
+135.40879234312797,0.0
+156.40879234312797,0.0
+156.40879234312797,1.0
+161.40879234312797,1.0
+161.40879234312797,2.0
+163.40879234312797,2.0
+163.40879234312797,1.0
+165.40879234312797,1.0
+165.40879234312797,2.0
+166.40879234312797,2.0
+166.40879234312797,3.0
+167.40879234312797,3.0
+167.40879234312797,4.0
+168.4009175572167,4.0
+168.4009175572167,0.0
+190.4009175572167,0.0
+190.4009175572167,1.0
+193.4009175572167,1.0
+193.4009175572167,2.0
+195.4009175572167,2.0
+195.4009175572167,3.0
+197.09354078318876,3.0
+197.09354078318876,0.0
+224.09354078318876,0.0
+224.09354078318876,1.0
+225.09354078318876,1.0
+225.09354078318876,2.0
+600.000002,2.0
+					</series>
+					<series title="" type="l" color="0xff3636" encoding="csv">0.0,0.0
+30.0,0.0
+30.0,1.0
+33.0,1.0
+33.0,2.0
+35.0,2.0
+35.0,3.0
+35.225066068116575,3.0
+35.225066068116575,0.0
+56.225066068116575,0.0
+56.225066068116575,1.0
+57.225066068116575,1.0
+57.225066068116575,2.0
+59.225066068116575,2.0
+59.225066068116575,1.0
+61.225066068116575,1.0
+61.225066068116575,0.0
+65.22506606811658,0.0
+65.22506606811658,1.0
+71.22506606811658,1.0
+71.22506606811658,0.0
+74.22506606811658,0.0
+74.22506606811658,1.0
+77.22506606811658,1.0
+77.22506606811658,2.0
+77.88900881423615,2.0
+77.88900881423615,0.0
+101.88900881423615,0.0
+101.88900881423615,1.0
+102.88900881423615,1.0
+102.88900881423615,2.0
+103.88900881423615,2.0
+103.88900881423615,1.0
+106.88900881423615,1.0
+106.88900881423615,0.0
+110.88900881423615,0.0
+110.88900881423615,1.0
+112.88900881423615,1.0
+112.88900881423615,0.0
+115.88900881423615,0.0
+115.88900881423615,1.0
+116.79407890557847,1.0
+116.79407890557847,0.0
+138.7940789055785,0.0
+138.7940789055785,1.0
+139.7940789055785,1.0
+139.7940789055785,0.0
+143.7940789055785,0.0
+143.7940789055785,1.0
+146.7940789055785,1.0
+146.7940789055785,2.0
+148.7940789055785,2.0
+148.7940789055785,1.0
+150.79407890557846,1.0
+150.79407890557846,2.0
+155.7940789055785,2.0
+155.7940789055785,1.0
+156.88546463938033,1.0
+156.88546463938033,0.0
+177.88546463938036,0.0
+177.88546463938036,1.0
+178.88546463938036,1.0
+178.88546463938036,0.0
+183.88546463938036,0.0
+183.88546463938036,1.0
+184.88546463938036,1.0
+184.88546463938036,0.0
+187.88546463938036,0.0
+187.88546463938036,1.0
+188.88546463938036,1.0
+188.88546463938036,0.0
+197.88546463938036,0.0
+197.88546463938036,1.0
+198.88546463938036,1.0
+198.88546463938036,0.0
+199.88546463938036,0.0
+199.88546463938036,1.0
+204.88546463938036,1.0
+204.88546463938036,2.0
+205.88546463938036,2.0
+205.88546463938036,1.0
+207.88546463938036,1.0
+207.88546463938036,2.0
+208.88546463938036,2.0
+208.88546463938036,3.0
+600.000002,3.0
+					</series>
+					<series title="" type="l" color="0xff3e3e" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+22.0,1.0
+22.0,2.0
+24.0,2.0
+24.0,3.0
+26.527811453212053,3.0
+26.527811453212053,0.0
+49.52781145321205,0.0
+49.56017346889712,1.0
+49.56017346889712,0.0
+77.56017346889712,0.0
+77.56017346889712,1.0
+78.56017346889712,1.0
+78.56017346889712,2.0
+82.56017346889712,2.0
+82.56017346889712,3.0
+83.56017346889712,3.0
+83.56017346889712,2.0
+84.56017346889712,2.0
+84.56017346889712,1.0
+85.56017346889712,1.0
+85.56017346889712,0.0
+93.56017346889712,0.0
+93.56017346889712,1.0
+94.56017346889712,1.0
+94.56017346889712,2.0
+96.56017346889713,2.0
+96.56017346889713,1.0
+97.56017346889713,1.0
+97.56017346889713,2.0
+100.56017346889713,2.0
+100.56017346889713,3.0
+102.56017346889712,3.0
+102.59026179020293,2.0
+102.59026179020293,0.0
+125.59026179020293,0.0
+125.59026179020293,1.0
+126.59026179020294,1.0
+126.59026179020294,2.0
+127.59026179020294,2.0
+127.59026179020294,1.0
+128.59026179020293,1.0
+128.59026179020293,2.0
+129.59026179020293,2.0
+129.59026179020293,1.0
+130.59026179020293,1.0
+130.59026179020293,0.0
+131.59026179020293,0.0
+131.59026179020293,1.0
+133.59026179020293,1.0
+133.59026179020293,2.0
+137.59026179020293,2.0
+137.59026179020293,3.0
+138.59026179020293,3.0
+138.59026179020293,4.0
+140.59026179020293,4.0
+140.59026179020293,3.0
+141.59026179020293,3.0
+141.59026179020293,4.0
+142.59026179020293,4.0
+142.59026179020293,3.0
+143.59026179020293,3.0
+143.59026179020293,2.0
+144.59026179020293,2.0
+144.59026179020293,1.0
+145.02847252690157,1.0
+145.02847252690157,0.0
+168.0284725269016,0.0
+168.0284725269016,1.0
+169.0284725269016,1.0
+169.0284725269016,0.0
+170.0284725269016,0.0
+170.0284725269016,1.0
+172.0284725269016,1.0
+172.0284725269016,0.0
+173.0284725269016,0.0
+173.0284725269016,1.0
+174.0284725269016,1.0
+174.0284725269016,0.0
+180.02847252690157,0.0
+180.02847252690157,1.0
+600.000002,1.0
+					</series>
+					<series title="" type="l" color="0xff4747" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+24.0,1.0
+24.0,0.0
+26.0,0.0
+26.0,1.0
+28.0,1.0
+28.0,2.0
+30.0,2.0
+30.0,3.0
+31.311978803016245,3.0
+31.311978803016245,0.0
+53.311978803016245,0.0
+53.311978803016245,1.0
+54.311978803016245,1.0
+54.311978803016245,2.0
+56.311978803016245,2.0
+56.311978803016245,1.0
+58.311978803016245,1.0
+58.311978803016245,2.0
+59.311978803016245,2.0
+59.311978803016245,3.0
+62.311978803016245,3.0
+62.311978803016245,4.0
+63.311978803016245,4.0
+63.311978803016245,3.0
+64.31197880301625,3.0
+64.31197880301625,4.0
+66.31197880301625,4.0
+66.31197880301625,5.0
+67.31197880301625,5.0
+67.31197880301625,6.0
+70.31197880301625,6.0
+70.31197880301625,5.0
+72.31197880301625,5.0
+72.31197880301625,4.0
+76.31197880301625,4.0
+76.31197880301625,3.0
+77.89040223881602,3.0
+77.89040223881602,0.0
+99.89040223881602,0.0
+99.89040223881602,1.0
+100.89040223881602,1.0
+100.89040223881602,0.0
+104.89040223881602,0.0
+104.89040223881602,1.0
+106.89040223881602,1.0
+106.89040223881602,0.0
+108.89040223881602,0.0
+108.89040223881602,1.0
+109.89040223881602,1.0
+109.89040223881602,2.0
+110.89040223881602,2.0
+110.89040223881602,1.0
+112.89040223881602,1.0
+112.89040223881602,2.0
+117.89040223881602,2.0
+117.89040223881602,1.0
+118.89040223881602,1.0
+118.89040223881602,0.0
+119.89040223881602,0.0
+119.89040223881602,1.0
+121.89040223881602,1.0
+121.89040223881602,0.0
+130.89040223881602,0.0
+130.89040223881602,1.0
+132.89040223881602,1.0
+132.89040223881602,0.0
+133.89040223881602,0.0
+133.89040223881602,1.0
+134.89040223881602,1.0
+134.89040223881602,2.0
+136.89040223881602,2.0
+136.89040223881602,1.0
+137.89040223881602,1.0
+137.89040223881602,0.0
+138.89040223881605,0.0
+138.89040223881605,1.0
+139.89040223881605,1.0
+139.89040223881605,0.0
+141.89040223881602,0.0
+141.89040223881602,1.0
+143.89040223881602,1.0
+143.89040223881602,2.0
+144.89040223881602,2.0
+144.89040223881602,3.0
+146.89040223881602,3.0
+146.89040223881602,4.0
+147.89040223881602,4.0
+147.89040223881602,5.0
+148.24007440382815,5.0
+148.24007440382815,0.0
+169.24007440382815,0.0
+169.24007440382815,1.0
+171.02072484795846,1.0
+171.02072484795846,0.0
+193.02072484795846,0.0
+193.02072484795846,1.0
+194.02072484795846,1.0
+194.02072484795846,2.0
+600.000002,2.0
+					</series>
+					<series title="" type="l" color="0xff5050" encoding="csv">0.0,0.0
+29.0,0.0
+29.0,1.0
+31.0,1.0
+31.0,0.0
+37.0,0.0
+37.0,1.0
+39.0,1.0
+39.0,0.0
+42.0,0.0
+42.0,1.0
+44.0,1.0
+44.0,0.0
+49.0,0.0
+49.0,1.0
+52.0,1.0
+52.0,2.0
+52.217381629142096,2.0
+52.217381629142096,0.0
+76.2173816291421,0.0
+76.2173816291421,1.0
+76.51062616494403,1.0
+76.51062616494403,0.0
+98.51062616494403,0.0
+98.51062616494403,1.0
+99.51062616494403,1.0
+99.51062616494403,0.0
+100.51062616494403,0.0
+100.51062616494403,1.0
+101.51062616494403,1.0
+101.51062616494403,2.0
+102.51062616494403,2.0
+102.51062616494403,1.0
+103.51062616494403,1.0
+103.51062616494403,0.0
+105.51062616494403,0.0
+105.51062616494403,1.0
+107.51062616494403,1.0
+107.51062616494403,2.0
+108.51062616494403,2.0
+108.51062616494403,3.0
+109.51062616494403,3.0
+109.51062616494403,4.0
+109.85234299183742,4.0
+109.85234299183742,0.0
+133.85234299183742,0.0
+133.85234299183742,1.0
+135.85234299183742,1.0
+135.85234299183742,2.0
+137.85234299183742,2.0
+137.85234299183742,1.0
+139.85234299183742,1.0
+139.85234299183742,0.0
+141.85234299183742,0.0
+141.85234299183742,1.0
+143.85234299183742,1.0
+143.85234299183742,2.0
+144.85234299183742,2.0
+144.85234299183742,3.0
+145.85234299183742,3.0
+145.85234299183742,4.0
+148.17718555280842,4.0
+148.17718555280842,0.0
+169.17718555280842,0.0
+169.17718555280842,1.0
+170.17718555280842,1.0
+170.17718555280842,0.0
+171.17718555280842,0.0
+171.17718555280842,1.0
+600.000002,1.0
+					</series>
+					<series title="lives" type="l" color="0x00ff00" encoding="csv">0.0,5.0
+49.0,5.0
+49.0,4.0
+75.80221157241613,4.0
+75.80221157241613,3.0
+114.24426725398432,3.0
+114.24426725398432,2.0
+147.5488896943504,2.0
+147.5488896943504,1.0
+177.73490432657914,1.0
+177.73490432657914,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x09ff09" encoding="csv">0.0,5.0
+36.0,5.0
+36.0,4.0
+76.4072850451339,4.0
+76.4072850451339,3.0
+220.0,3.0
+220.0,2.0
+246.09947563196758,2.0
+246.09947563196758,1.0
+283.94217151078624,1.0
+283.94217151078624,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x12ff12" encoding="csv">0.0,5.0
+39.0,5.0
+39.0,4.0
+83.76951143145561,4.0
+83.76951143145561,3.0
+129.29518995242307,3.0
+129.29518995242307,2.0
+166.4218664145481,2.0
+166.4218664145481,1.0
+197.45133318909558,1.0
+197.45133318909558,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x1bff1b" encoding="csv">0.0,5.0
+31.0,5.0
+31.0,4.0
+69.09388167434372,4.0
+69.09388167434372,3.0
+102.0202418868519,3.0
+102.0202418868519,2.0
+134.09141193633857,2.0
+134.09141193633857,1.0
+162.0,1.0
+162.0,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x24ff24" encoding="csv">0.0,5.0
+38.0,5.0
+38.0,4.0
+87.61120266839862,4.0
+87.61120266839862,3.0
+116.5225221821718,3.0
+116.5225221821718,2.0
+144.0,2.0
+144.0,1.0
+171.0,1.0
+171.0,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x2dff2d" encoding="csv">0.0,5.0
+93.0,5.0
+93.0,4.0
+135.0,4.0
+135.0,3.0
+168.0,3.0
+168.0,2.0
+196.4009175572167,2.0
+196.4009175572167,1.0
+229.09354078318876,1.0
+229.09354078318876,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x36ff36" encoding="csv">0.0,5.0
+35.0,5.0
+35.0,4.0
+77.22506606811658,4.0
+77.22506606811658,3.0
+115.88900881423615,3.0
+115.88900881423615,2.0
+156.79407890557846,2.0
+156.79407890557846,1.0
+209.88546463938036,1.0
+209.88546463938036,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x3eff3e" encoding="csv">0.0,5.0
+26.0,5.0
+26.0,4.0
+49.52781145321205,4.0
+49.52781145321205,3.0
+102.56017346889712,3.0
+102.56017346889712,2.0
+144.59026179020293,2.0
+144.59026179020293,1.0
+180.02847252690157,1.0
+180.02847252690157,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x47ff47" encoding="csv">0.0,5.0
+31.0,5.0
+31.0,4.0
+77.31197880301625,4.0
+77.31197880301625,3.0
+147.89040223881602,3.0
+147.89040223881602,2.0
+171.0,2.0
+171.0,1.0
+194.02072484795846,1.0
+194.02072484795846,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x50ff50" encoding="csv">0.0,5.0
+52.0,5.0
+52.0,4.0
+76.2173816291421,4.0
+76.2173816291421,3.0
+109.51062616494403,3.0
+109.51062616494403,2.0
+147.85234299183742,2.0
+147.85234299183742,1.0
+172.17718555280842,1.0
+172.17718555280842,0.0
+600.000002,0.0
+					</series>
+					<series title="score" type="l" color="0x0000ff" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+27.0,1.0
+27.0,2.0
+30.0,2.0
+30.0,3.0
+32.0,3.0
+32.0,4.0
+35.0,4.0
+35.0,5.0
+37.0,5.0
+37.0,6.0
+38.0,6.0
+38.0,7.0
+45.0,7.0
+45.0,8.0
+72.80221157241613,8.0
+72.80221157241613,9.0
+74.80221157241613,9.0
+74.80221157241613,10.0
+97.24426725398432,10.0
+97.24426725398432,11.0
+98.24426725398432,11.0
+98.24426725398432,12.0
+102.24426725398432,12.0
+102.24426725398432,13.0
+109.24426725398432,13.0
+109.24426725398432,14.0
+114.24426725398432,14.0
+114.24426725398432,15.0
+135.5488896943504,15.0
+135.5488896943504,16.0
+137.5488896943504,16.0
+137.5488896943504,17.0
+138.5488896943504,17.0
+138.5488896943504,18.0
+139.5488896943504,18.0
+139.5488896943504,19.0
+146.5488896943504,19.0
+146.5488896943504,20.0
+168.73490432657914,20.0
+168.73490432657914,21.0
+177.73490432657914,21.0
+177.73490432657914,22.0
+600.000002,22.0
+					</series>
+					<series title="" type="l" color="0x0909ff" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+24.0,1.0
+24.0,2.0
+26.0,2.0
+26.0,3.0
+28.0,3.0
+28.0,4.0
+30.0,4.0
+30.0,5.0
+33.0,5.0
+33.0,6.0
+35.0,6.0
+35.0,7.0
+57.407285045133904,7.0
+57.407285045133904,8.0
+60.407285045133904,8.0
+60.407285045133904,9.0
+66.4072850451339,9.0
+66.4072850451339,10.0
+73.4072850451339,10.0
+73.4072850451339,11.0
+108.32428234375675,11.0
+108.32428234375675,12.0
+110.32428234375674,12.0
+110.32428234375674,13.0
+115.32428234375674,13.0
+115.32428234375674,14.0
+120.32428234375674,14.0
+120.32428234375674,15.0
+131.32428234375675,15.0
+131.32428234375675,16.0
+133.32428234375675,16.0
+133.32428234375675,17.0
+136.32428234375675,17.0
+136.32428234375675,18.0
+138.32428234375675,18.0
+138.32428234375675,19.0
+141.32428234375675,19.0
+141.32428234375675,20.0
+149.32428234375675,20.0
+149.32428234375675,21.0
+153.32428234375675,21.0
+153.32428234375675,22.0
+156.32428234375675,22.0
+156.32428234375675,23.0
+168.32428234375675,23.0
+168.32428234375675,24.0
+179.32428234375675,24.0
+179.32428234375675,25.0
+182.32428234375675,25.0
+182.32428234375675,26.0
+186.32428234375675,26.0
+186.32428234375675,27.0
+193.32428234375675,27.0
+193.32428234375675,28.0
+196.32428234375675,28.0
+196.32428234375675,29.0
+198.32428234375675,29.0
+198.32428234375675,30.0
+200.32428234375675,30.0
+200.32428234375675,31.0
+201.32428234375675,31.0
+201.32428234375675,32.0
+203.32428234375675,32.0
+203.32428234375675,33.0
+206.32428234375675,33.0
+206.32428234375675,34.0
+213.32428234375675,34.0
+213.32428234375675,35.0
+217.32428234375675,35.0
+217.32428234375675,36.0
+219.32428234375675,36.0
+219.32428234375675,37.0
+241.09947563196758,37.0
+241.09947563196758,38.0
+246.09947563196758,38.0
+246.09947563196758,39.0
+272.94217151078624,39.0
+272.94217151078624,40.0
+273.94217151078624,40.0
+273.94217151078624,41.0
+274.94217151078624,41.0
+274.94217151078624,42.0
+277.94217151078624,42.0
+277.94217151078624,43.0
+279.94217151078624,43.0
+279.94217151078624,44.0
+280.9421715107862,44.0
+280.9421715107862,45.0
+282.94217151078624,45.0
+282.94217151078624,46.0
+283.94217151078624,46.0
+283.94217151078624,47.0
+600.000002,47.0
+					</series>
+					<series title="" type="l" color="0x1212ff" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+27.0,1.0
+27.0,2.0
+28.0,2.0
+28.0,3.0
+36.0,3.0
+36.0,4.0
+62.76951143145561,4.0
+62.76951143145561,5.0
+70.76951143145561,5.0
+70.76951143145561,6.0
+74.76951143145561,6.0
+74.76951143145561,7.0
+77.76951143145561,7.0
+77.76951143145561,8.0
+80.76951143145561,8.0
+80.76951143145561,9.0
+82.76951143145561,9.0
+82.76951143145561,10.0
+83.76951143145561,10.0
+83.76951143145561,11.0
+108.29518995242307,11.0
+108.29518995242307,12.0
+113.29518995242307,12.0
+113.29518995242307,13.0
+118.29518995242307,13.0
+118.29518995242307,14.0
+121.29518995242307,14.0
+121.29518995242307,15.0
+123.29518995242307,15.0
+123.29518995242307,16.0
+125.29518995242307,16.0
+125.29518995242307,17.0
+128.2951899524231,17.0
+128.2951899524231,18.0
+155.4218664145481,18.0
+155.4218664145481,19.0
+156.4218664145481,19.0
+156.4218664145481,20.0
+161.4218664145481,20.0
+161.4218664145481,21.0
+164.4218664145481,21.0
+164.4218664145481,22.0
+165.4218664145481,22.0
+165.4218664145481,23.0
+166.4218664145481,23.0
+166.4218664145481,24.0
+191.45133318909558,24.0
+191.45133318909558,25.0
+193.45133318909558,25.0
+193.45133318909558,26.0
+195.45133318909558,26.0
+195.45133318909558,27.0
+197.45133318909558,27.0
+197.45133318909558,28.0
+600.000002,28.0
+					</series>
+					<series title="" type="l" color="0x1b1bff" encoding="csv">0.0,0.0
+22.0,0.0
+22.0,1.0
+31.0,1.0
+31.0,2.0
+52.09388167434372,2.0
+52.09388167434372,3.0
+53.09388167434372,3.0
+53.09388167434372,4.0
+54.09388167434372,4.0
+54.09388167434372,5.0
+56.09388167434372,5.0
+56.09388167434372,6.0
+64.09388167434372,6.0
+64.09388167434372,7.0
+67.09388167434372,7.0
+67.09388167434372,8.0
+92.0202418868519,8.0
+92.0202418868519,9.0
+94.0202418868519,9.0
+94.0202418868519,10.0
+98.0202418868519,10.0
+98.0202418868519,11.0
+99.0202418868519,11.0
+99.0202418868519,12.0
+100.0202418868519,12.0
+100.0202418868519,13.0
+123.09141193633859,13.0
+123.09141193633859,14.0
+125.09141193633859,14.0
+125.09141193633859,15.0
+127.09141193633859,15.0
+127.09141193633859,16.0
+131.0914119363386,16.0
+131.0914119363386,17.0
+133.09141193633857,17.0
+133.09141193633857,18.0
+156.1333901062697,18.0
+156.1333901062697,19.0
+159.1333901062697,19.0
+159.1333901062697,20.0
+600.000002,20.0
+					</series>
+					<series title="" type="l" color="0x2424ff" encoding="csv">0.0,0.0
+22.0,0.0
+22.0,1.0
+23.0,1.0
+23.0,2.0
+25.0,2.0
+25.0,3.0
+28.0,3.0
+28.0,4.0
+33.0,4.0
+33.0,5.0
+37.0,5.0
+37.0,6.0
+38.0,6.0
+38.0,7.0
+59.61120266839862,7.0
+59.61120266839862,8.0
+62.61120266839862,8.0
+62.61120266839862,9.0
+65.61120266839862,9.0
+65.61120266839862,10.0
+71.61120266839862,10.0
+71.61120266839862,11.0
+76.61120266839862,11.0
+76.61120266839862,12.0
+80.61120266839862,12.0
+80.61120266839862,13.0
+82.61120266839862,13.0
+82.61120266839862,14.0
+83.61120266839862,14.0
+83.61120266839862,15.0
+109.52252218217178,15.0
+109.52252218217178,16.0
+114.52252218217178,16.0
+114.52252218217178,17.0
+138.46908180912675,17.0
+138.46908180912675,18.0
+141.46908180912675,18.0
+141.46908180912675,19.0
+165.41771232395402,19.0
+165.41771232395402,20.0
+167.41771232395402,20.0
+167.41771232395402,21.0
+600.000002,21.0
+					</series>
+					<series title="" type="l" color="0x2d2dff" encoding="csv">0.0,0.0
+24.0,0.0
+24.0,1.0
+29.0,1.0
+29.0,2.0
+31.0,2.0
+31.0,3.0
+33.0,3.0
+33.0,4.0
+41.0,4.0
+41.0,5.0
+49.0,5.0
+49.0,6.0
+50.0,6.0
+50.0,7.0
+57.0,7.0
+57.0,8.0
+58.0,8.0
+58.0,9.0
+69.0,9.0
+69.0,10.0
+71.0,10.0
+71.0,11.0
+77.0,11.0
+77.0,12.0
+80.0,12.0
+80.0,13.0
+86.0,13.0
+86.0,14.0
+89.0,14.0
+89.0,15.0
+117.62427988252603,15.0
+117.62427988252603,16.0
+118.62427988252603,16.0
+118.62427988252603,17.0
+123.62427988252603,17.0
+123.62427988252603,18.0
+131.62427988252603,18.0
+131.62427988252603,19.0
+134.62427988252603,19.0
+134.62427988252603,20.0
+156.40879234312797,20.0
+156.40879234312797,21.0
+161.40879234312797,21.0
+161.40879234312797,22.0
+165.40879234312797,22.0
+165.40879234312797,23.0
+166.40879234312797,23.0
+166.40879234312797,24.0
+167.40879234312797,24.0
+167.40879234312797,25.0
+190.4009175572167,25.0
+190.4009175572167,26.0
+193.4009175572167,26.0
+193.4009175572167,27.0
+195.4009175572167,27.0
+195.4009175572167,28.0
+224.09354078318876,28.0
+224.09354078318876,29.0
+225.09354078318876,29.0
+225.09354078318876,30.0
+600.000002,30.0
+					</series>
+					<series title="" type="l" color="0x3636ff" encoding="csv">0.0,0.0
+30.0,0.0
+30.0,1.0
+33.0,1.0
+33.0,2.0
+35.0,2.0
+35.0,3.0
+56.225066068116575,3.0
+56.225066068116575,4.0
+57.225066068116575,4.0
+57.225066068116575,5.0
+65.22506606811658,5.0
+65.22506606811658,6.0
+74.22506606811658,6.0
+74.22506606811658,7.0
+77.22506606811658,7.0
+77.22506606811658,8.0
+101.88900881423615,8.0
+101.88900881423615,9.0
+102.88900881423615,9.0
+102.88900881423615,10.0
+110.88900881423615,10.0
+110.88900881423615,11.0
+115.88900881423615,11.0
+115.88900881423615,12.0
+138.7940789055785,12.0
+138.7940789055785,13.0
+143.7940789055785,13.0
+143.7940789055785,14.0
+146.7940789055785,14.0
+146.7940789055785,15.0
+150.79407890557846,15.0
+150.79407890557846,16.0
+177.88546463938036,16.0
+177.88546463938036,17.0
+183.88546463938036,17.0
+183.88546463938036,18.0
+187.88546463938036,18.0
+187.88546463938036,19.0
+197.88546463938036,19.0
+197.88546463938036,20.0
+199.88546463938036,20.0
+199.88546463938036,21.0
+204.88546463938036,21.0
+204.88546463938036,22.0
+207.88546463938036,22.0
+207.88546463938036,23.0
+208.88546463938036,23.0
+208.88546463938036,24.0
+600.000002,24.0
+					</series>
+					<series title="" type="l" color="0x3e3eff" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+22.0,1.0
+22.0,2.0
+24.0,2.0
+24.0,3.0
+49.52781145321205,3.0
+49.52781145321205,4.0
+77.56017346889712,4.0
+77.56017346889712,5.0
+78.56017346889712,5.0
+78.56017346889712,6.0
+82.56017346889712,6.0
+82.56017346889712,7.0
+93.56017346889712,7.0
+93.56017346889712,8.0
+94.56017346889712,8.0
+94.56017346889712,9.0
+97.56017346889713,9.0
+97.56017346889713,10.0
+100.56017346889713,10.0
+100.56017346889713,11.0
+125.59026179020293,11.0
+125.59026179020293,12.0
+126.59026179020294,12.0
+126.59026179020294,13.0
+128.59026179020293,13.0
+128.59026179020293,14.0
+131.59026179020293,14.0
+131.59026179020293,15.0
+133.59026179020293,15.0
+133.59026179020293,16.0
+137.59026179020293,16.0
+137.59026179020293,17.0
+138.59026179020293,17.0
+138.59026179020293,18.0
+141.59026179020293,18.0
+141.59026179020293,19.0
+168.0284725269016,19.0
+168.0284725269016,20.0
+170.0284725269016,20.0
+170.0284725269016,21.0
+173.0284725269016,21.0
+173.0284725269016,22.0
+180.02847252690157,22.0
+180.02847252690157,23.0
+600.000002,23.0
+					</series>
+					<series title="" type="l" color="0x4747ff" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+26.0,1.0
+26.0,2.0
+28.0,2.0
+28.0,3.0
+30.0,3.0
+30.0,4.0
+53.311978803016245,4.0
+53.311978803016245,5.0
+54.311978803016245,5.0
+54.311978803016245,6.0
+58.311978803016245,6.0
+58.311978803016245,7.0
+59.311978803016245,7.0
+59.311978803016245,8.0
+62.311978803016245,8.0
+62.311978803016245,9.0
+64.31197880301625,9.0
+64.31197880301625,10.0
+66.31197880301625,10.0
+66.31197880301625,11.0
+67.31197880301625,11.0
+67.31197880301625,12.0
+99.89040223881602,12.0
+99.89040223881602,13.0
+104.89040223881602,13.0
+104.89040223881602,14.0
+108.89040223881602,14.0
+108.89040223881602,15.0
+109.89040223881602,15.0
+109.89040223881602,16.0
+112.89040223881602,16.0
+112.89040223881602,17.0
+119.89040223881602,17.0
+119.89040223881602,18.0
+130.89040223881602,18.0
+130.89040223881602,19.0
+133.89040223881602,19.0
+133.89040223881602,20.0
+134.89040223881602,20.0
+134.89040223881602,21.0
+138.89040223881605,21.0
+138.89040223881605,22.0
+141.89040223881602,22.0
+141.89040223881602,23.0
+143.89040223881602,23.0
+143.89040223881602,24.0
+144.89040223881602,24.0
+144.89040223881602,25.0
+146.89040223881602,25.0
+146.89040223881602,26.0
+147.89040223881602,26.0
+147.89040223881602,27.0
+169.24007440382815,27.0
+169.24007440382815,28.0
+193.02072484795846,28.0
+193.02072484795846,29.0
+194.02072484795846,29.0
+194.02072484795846,30.0
+600.000002,30.0
+					</series>
+					<series title="" type="l" color="0x5050ff" encoding="csv">0.0,0.0
+29.0,0.0
+29.0,1.0
+37.0,1.0
+37.0,2.0
+42.0,2.0
+42.0,3.0
+49.0,3.0
+49.0,4.0
+52.0,4.0
+52.0,5.0
+76.2173816291421,5.0
+76.2173816291421,6.0
+98.51062616494403,6.0
+98.51062616494403,7.0
+100.51062616494403,7.0
+100.51062616494403,8.0
+101.51062616494403,8.0
+101.51062616494403,9.0
+105.51062616494403,9.0
+105.51062616494403,10.0
+107.51062616494403,10.0
+107.51062616494403,11.0
+108.51062616494403,11.0
+108.51062616494403,12.0
+109.51062616494403,12.0
+109.51062616494403,13.0
+133.85234299183742,13.0
+133.85234299183742,14.0
+135.85234299183742,14.0
+135.85234299183742,15.0
+141.85234299183742,15.0
+141.85234299183742,16.0
+143.85234299183742,16.0
+143.85234299183742,17.0
+144.85234299183742,17.0
+144.85234299183742,18.0
+145.85234299183742,18.0
+145.85234299183742,19.0
+169.17718555280842,19.0
+169.17718555280842,20.0
+171.17718555280842,20.0
+171.17718555280842,21.0
+600.000002,21.0
+					</series>
+					<comment/>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>Pr[&lt;=1000] (&lt;&gt; levelsCompleted &gt;= 1 &amp;&amp; score &gt;= 200)</formula>
+			<comment>Cautious Q-I - Pr of completing level 1 with score&gt;=200 within 1000 t.u. [Strategy B: FroggerAltSMC]</comment>
+			<result outcome="success" type="interval" value="≤ 0.0499441 (95% CI)" timestamp="2026-05-16 16:17:12 +0200">
+				<details>≤ 0.0499441 (95% CI)</details>
+			</result>
+		</query>
+		<query>
+			<formula>Pr[&lt;=300] (&lt;&gt; baysFilled &gt;= 1)</formula>
+			<comment>Cautious Q-II - Pr of reaching a bay within 30s [Strategy B: FroggerAltSMC]</comment>
+			<result outcome="success" type="interval" value="≤ 0.0499441 (95% CI)" timestamp="2026-05-16 16:17:19 +0200">
+				<details>≤ 0.0499441 (95% CI)</details>
+			</result>
+		</query>
+		<query>
+			<formula>Pr[&lt;=300] (&lt;&gt; deathsByVehicle &gt;= 1)</formula>
+			<comment>Cautious Q-III - Pr of vehicle death within 30s [Strategy B: FroggerAltSMC]</comment>
+			<result outcome="success" type="interval" value="≥ 0.950056 (95% CI)" timestamp="2026-05-16 16:17:24 +0200">
+				<details>≥ 0.950056 (95% CI)</details>
+				<plot title="Probability Density Distribution" xaxis="run duration in time" yaxis="probability density">
+					<series title="density" type="b(8.469354)" color="0x0000ff" encoding="csv">23.0,0.04591718579940714
+31.469353731471713,0.011479296449851784
+39.93870746294343,0.027878291378211476
+48.40806119441515,0.009839396957015816
+56.87741492588686,0.01639899492835969
+65.34676865735858,0.0
+73.8161223888303,0.0032797989856719386
+82.28547612030201,0.0
+90.75482985177372,0.0032797989856719386
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">41.75311366087841,0.0
+41.75311366087841,0.04591718579940714
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=8.4694, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 99.22]
+Mean estimate of displayed sample: 41.75 ± 3.933 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Density Confidence Intervals" xaxis="run duration in time" yaxis="probability density">
+					<series title="upper limit" type="b(8.469354)" color="0xa0a0ff" encoding="csv">23.0,0.5110630637723108
+31.469353731471713,0.19011034044555922
+39.93870746294343,0.3509000340129239
+48.40806119441515,0.172608584683674
+56.87741492588686,0.24062593250302433
+65.34676865735858,0.04994408370585468
+73.8161223888303,0.09676728911341523
+82.28547612030201,0.04994408370585468
+90.75482985177372,0.09676728911341523
+					</series>
+					<series title="lower limit" type="b(8.469354)" color="0x0000ff" encoding="csv">23.0,0.2761546858474555
+31.469353731471713,0.039989500933602505
+39.93870746294343,0.14396606364540726
+48.40806119441515,0.031197509141384482
+56.87741492588686,0.06866420769681664
+65.34676865735858,0.0
+73.8161223888303,0.0033819003261732383
+82.28547612030201,0.0
+90.75482985177372,0.0033819003261732383
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">41.75311366087841,0.0
+41.75311366087841,0.06034262825429346
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=8.4694, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 99.22]
+Mean estimate of displayed sample: 41.75 ± 3.933 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Distribution" xaxis="run duration in time" yaxis="probability">
+					<series title="probability" type="b(8.469354)" color="0x0000ff" encoding="csv">23.0,0.3888888888888889
+31.469353731471713,0.09722222222222222
+39.93870746294343,0.2361111111111111
+48.40806119441515,0.08333333333333333
+56.87741492588686,0.1388888888888889
+65.34676865735858,0.0
+73.8161223888303,0.027777777777777776
+82.28547612030201,0.0
+90.75482985177372,0.027777777777777776
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">41.75311366087841,0.0
+41.75311366087841,0.3888888888888889
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=8.4694, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 99.22]
+Mean estimate of displayed sample: 41.75 ± 3.933 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Confidence Intervals" xaxis="run duration in time" yaxis="probability">
+					<series title="upper limit" type="b(8.469354)" color="0xa0a0ff" encoding="csv">23.0,0.5110630637723108
+31.469353731471713,0.19011034044555922
+39.93870746294343,0.3509000340129239
+48.40806119441515,0.172608584683674
+56.87741492588686,0.24062593250302433
+65.34676865735858,0.04994408370585468
+73.8161223888303,0.09676728911341523
+82.28547612030201,0.04994408370585468
+90.75482985177372,0.09676728911341523
+					</series>
+					<series title="lower limit" type="b(8.469354)" color="0x0000ff" encoding="csv">23.0,0.2761546858474555
+31.469353731471713,0.039989500933602505
+39.93870746294343,0.14396606364540726
+48.40806119441515,0.031197509141384482
+56.87741492588686,0.06866420769681664
+65.34676865735858,0.0
+73.8161223888303,0.0033819003261732383
+82.28547612030201,0.0
+90.75482985177372,0.0033819003261732383
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">41.75311366087841,0.0
+41.75311366087841,0.5110630637723108
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=8.4694, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 99.22]
+Mean estimate of displayed sample: 41.75 ± 3.933 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Distribution" xaxis="run duration in time" yaxis="probability">
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">23.0,0.0
+31.469353731471713,0.3888888888888889
+39.93870746294343,0.4861111111111111
+48.40806119441515,0.7222222222222222
+56.87741492588686,0.8055555555555556
+65.34676865735858,0.9444444444444444
+73.8161223888303,0.9444444444444444
+82.28547612030201,0.9722222222222222
+90.75482985177372,0.9722222222222222
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">41.75311366087841,0.0
+41.75311366087841,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=8.4694, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 99.22]
+Mean estimate of displayed sample: 41.75 ± 3.933 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Confidence Intervals" xaxis="run duration in time" yaxis="probability">
+					<series title="upper limit" type="k" color="0x0000dd" encoding="csv">23.0,0.04994408370585468
+31.469353731471713,0.5110630637723108
+39.93870746294343,0.606899953520338
+48.40806119441515,0.8213571188477201
+56.87741492588686,0.8894162133215106
+65.34676865735858,0.9846574628888694
+73.8161223888303,0.9846574628888694
+82.28547612030201,0.9966180996738268
+90.75482985177372,0.9966180996738268
+					</series>
+					<series title="lower limit" type="k" color="0xdd0000" encoding="csv">23.0,0.0
+31.469353731471713,0.2761546858474555
+39.93870746294343,0.36650027881923314
+48.40806119441515,0.604094181767964
+56.87741492588686,0.6953310667013166
+65.34676865735858,0.863821350687076
+73.8161223888303,0.863821350687076
+82.28547612030201,0.9032327108865847
+90.75482985177372,0.9032327108865847
+					</series>
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">23.0,0.0
+31.469353731471713,0.3888888888888889
+39.93870746294343,0.4861111111111111
+48.40806119441515,0.7222222222222222
+56.87741492588686,0.8055555555555556
+65.34676865735858,0.9444444444444444
+73.8161223888303,0.9444444444444444
+82.28547612030201,0.9722222222222222
+90.75482985177372,0.9722222222222222
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">41.75311366087841,0.0
+41.75311366087841,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=8.4694, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 99.22]
+Mean estimate of displayed sample: 41.75 ± 3.933 (95% CI)</comment>
+				</plot>
+				<plot title="Frequency Histogram" xaxis="run duration in time" yaxis="count">
+					<series title="count" type="b(8.469354)" color="0x0000ff" encoding="csv">23.0,28.0
+31.469353731471713,7.0
+39.93870746294343,17.0
+48.40806119441515,6.0
+56.87741492588686,10.0
+65.34676865735858,0.0
+73.8161223888303,2.0
+82.28547612030201,0.0
+90.75482985177372,2.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">41.75311366087841,0.0
+41.75311366087841,28.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=8.4694, bucket count=9
+Runs: 72 in total, 72 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [23, 99.22]
+Mean estimate of displayed sample: 41.75 ± 3.933 (95% CI)</comment>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>Pr[&lt;=300] (&lt;&gt; deathsByWater &gt;= 1)</formula>
+			<comment>Cautious Q-IV - Pr of drowning within 30s [Strategy B: FroggerAltSMC]</comment>
+			<result outcome="success" type="quantity" value="0.184276 ± 0.0465557 (95% CI)" timestamp="2026-05-16 16:17:34 +0200">
+				<details>0.184276 ± 0.0465557 (95% CI)</details>
+				<plot title="Probability Density Distribution" xaxis="run duration in time" yaxis="probability density">
+					<series title="density" type="b(23.020898)" color="0x0000ff" encoding="csv">31.0,0.0016944209580849708
+54.02089809055906,9.242296135008931E-4
+77.04179618111812,9.242296135008931E-4
+100.06269427167719,0.0016944209580849708
+123.08359236223625,7.701913445840777E-4
+146.1044904527953,0.0012323061513345242
+169.12538854335438,1.5403826891681552E-4
+192.14628663391343,4.6211480675044657E-4
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">105.97304855554417,0.0
+105.97304855554417,0.0016944209580849708
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=23.021, bucket count=8
+Runs: 282 in total, 51 (18.085%) displayed, 231 (81.915%) remaining
+Span of displayed sample: [31, 215.2]
+Mean estimate of displayed sample: 106 ± 13.85 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Density Confidence Intervals" xaxis="run duration in time" yaxis="probability density">
+					<series title="upper limit" type="b(23.020898)" color="0xa0a0ff" encoding="csv">31.0,0.06872133704523338
+54.02089809055906,0.04573256523645002
+77.04179618111812,0.04573256523645002
+100.06269427167719,0.06872133704523338
+123.08359236223625,0.0408897446507524
+146.1044904527953,0.055130466976454545
+169.12538854335438,0.019598192126885985
+192.14628663391343,0.030773122826331576
+					</series>
+					<series title="lower limit" type="b(23.020898)" color="0x0000ff" encoding="csv">31.0,0.01963033269129105
+54.02089809055906,0.00784721775473933
+77.04179618111812,0.00784721775473933
+100.06269427167719,0.01963033269129105
+123.08359236223625,0.005781482184213594
+146.1044904527953,0.012325543144229097
+169.12538854335438,8.977543088200136E-5
+192.14628663391343,0.0021992689410797943
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">105.97304855554417,0.0
+105.97304855554417,0.0029851718544992908
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=23.021, bucket count=8
+Runs: 282 in total, 51 (18.085%) displayed, 231 (81.915%) remaining
+Span of displayed sample: [31, 215.2]
+Mean estimate of displayed sample: 106 ± 13.85 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Distribution" xaxis="run duration in time" yaxis="probability">
+					<series title="probability" type="b(23.020898)" color="0x0000ff" encoding="csv">31.0,0.03900709219858156
+54.02089809055906,0.02127659574468085
+77.04179618111812,0.02127659574468085
+100.06269427167719,0.03900709219858156
+123.08359236223625,0.01773049645390071
+146.1044904527953,0.028368794326241134
+169.12538854335438,0.0035460992907801418
+192.14628663391343,0.010638297872340425
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">105.97304855554417,0.0
+105.97304855554417,0.03900709219858156
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=23.021, bucket count=8
+Runs: 282 in total, 51 (18.085%) displayed, 231 (81.915%) remaining
+Span of displayed sample: [31, 215.2]
+Mean estimate of displayed sample: 106 ± 13.85 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Confidence Intervals" xaxis="run duration in time" yaxis="probability">
+					<series title="upper limit" type="b(23.020898)" color="0xa0a0ff" encoding="csv">31.0,0.06872133704523338
+54.02089809055906,0.04573256523645002
+77.04179618111812,0.04573256523645002
+100.06269427167719,0.06872133704523338
+123.08359236223625,0.0408897446507524
+146.1044904527953,0.055130466976454545
+169.12538854335438,0.019598192126885985
+192.14628663391343,0.030773122826331576
+					</series>
+					<series title="lower limit" type="b(23.020898)" color="0x0000ff" encoding="csv">31.0,0.01963033269129105
+54.02089809055906,0.00784721775473933
+77.04179618111812,0.00784721775473933
+100.06269427167719,0.01963033269129105
+123.08359236223625,0.005781482184213594
+146.1044904527953,0.012325543144229097
+169.12538854335438,8.977543088200136E-5
+192.14628663391343,0.0021992689410797943
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">105.97304855554417,0.0
+105.97304855554417,0.06872133704523338
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=23.021, bucket count=8
+Runs: 282 in total, 51 (18.085%) displayed, 231 (81.915%) remaining
+Span of displayed sample: [31, 215.2]
+Mean estimate of displayed sample: 106 ± 13.85 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Distribution" xaxis="run duration in time" yaxis="probability">
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">31.0,0.0
+54.02089809055906,0.03900709219858156
+77.04179618111812,0.06028368794326241
+100.06269427167719,0.08156028368794327
+123.08359236223625,0.12056737588652482
+146.1044904527953,0.13829787234042554
+169.12538854335438,0.16666666666666666
+192.14628663391343,0.1702127659574468
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">105.97304855554417,0.0
+105.97304855554417,0.18085106382978722
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=23.021, bucket count=8
+Runs: 282 in total, 51 (18.085%) displayed, 231 (81.915%) remaining
+Span of displayed sample: [31, 215.2]
+Mean estimate of displayed sample: 106 ± 13.85 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Confidence Intervals" xaxis="run duration in time" yaxis="probability">
+					<series title="upper limit" type="k" color="0x0000dd" encoding="csv">31.0,0.012995946646552816
+54.02089809055906,0.06872133704523338
+77.04179618111812,0.09476737185802168
+100.06269427167719,0.11986758670344501
+123.08359236223625,0.16438888995024342
+146.1044904527953,0.1841750865017181
+169.12538854335438,0.21539447435432896
+192.14628663391343,0.2192638005060458
+					</series>
+					<series title="lower limit" type="k" color="0xdd0000" encoding="csv">31.0,0.0
+54.02089809055906,0.01963033269129105
+77.04179618111812,0.035506086252344506
+100.06269427167719,0.052403754566826326
+123.08359236223625,0.08495950056838684
+146.1044904527953,0.10022624022605131
+169.12538854335438,0.1251047206775014
+192.14628663391343,0.1282484908121656
+					</series>
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">31.0,0.0
+54.02089809055906,0.03900709219858156
+77.04179618111812,0.06028368794326241
+100.06269427167719,0.08156028368794327
+123.08359236223625,0.12056737588652482
+146.1044904527953,0.13829787234042554
+169.12538854335438,0.16666666666666666
+192.14628663391343,0.1702127659574468
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">105.97304855554417,0.0
+105.97304855554417,0.18085106382978722
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=23.021, bucket count=8
+Runs: 282 in total, 51 (18.085%) displayed, 231 (81.915%) remaining
+Span of displayed sample: [31, 215.2]
+Mean estimate of displayed sample: 106 ± 13.85 (95% CI)</comment>
+				</plot>
+				<plot title="Frequency Histogram" xaxis="run duration in time" yaxis="count">
+					<series title="count" type="b(23.020898)" color="0x0000ff" encoding="csv">31.0,11.0
+54.02089809055906,6.0
+77.04179618111812,6.0
+100.06269427167719,11.0
+123.08359236223625,5.0
+146.1044904527953,8.0
+169.12538854335438,1.0
+192.14628663391343,3.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">105.97304855554417,0.0
+105.97304855554417,11.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=23.021, bucket count=8
+Runs: 282 in total, 51 (18.085%) displayed, 231 (81.915%) remaining
+Span of displayed sample: [31, 215.2]
+Mean estimate of displayed sample: 106 ± 13.85 (95% CI)</comment>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>E[&lt;=3000; 100] (max: score)</formula>
+			<comment>Cautious Q-V - Expected max score within 5min [Strategy B: FroggerAltSMC]</comment>
+			<result outcome="success" type="quantity" value="22.75 ± 1.39776 (95% CI)" timestamp="2026-05-16 16:18:02 +0200">
+				<details>22.75 ± 1.39776 (95% CI)</details>
+				<plot title="Probability Density Distribution" xaxis="max: score" yaxis="probability density">
+					<series title="density" type="b(3.000000)" color="0x0000ff" encoding="csv">10.0,0.016666666666666666
+13.0,0.02
+16.0,0.06
+19.0,0.07
+22.0,0.07
+25.0,0.023333333333333334
+28.0,0.013333333333333334
+31.0,0.03333333333333333
+34.0,0.01
+37.0,0.01
+40.0,0.006666666666666667
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">22.75,0.0
+22.75,0.06999999999999999
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=11
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [10, 42]
+Mean estimate of displayed sample: 22.75 ± 1.398 (95% CI)</comment>
+				</plot>
+				<plot title="Probability Distribution" xaxis="max: score" yaxis="probability">
+					<series title="probability" type="b(3.000000)" color="0x0000ff" encoding="csv">10.0,0.05
+13.0,0.06
+16.0,0.18
+19.0,0.21
+22.0,0.21
+25.0,0.07
+28.0,0.04
+31.0,0.1
+34.0,0.03
+37.0,0.03
+40.0,0.02
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">22.75,0.0
+22.75,0.21
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=11
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [10, 42]
+Mean estimate of displayed sample: 22.75 ± 1.398 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Distribution" xaxis="max: score" yaxis="probability">
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">10.0,0.0
+13.0,0.05
+16.0,0.11
+19.0,0.29
+22.0,0.5
+25.0,0.71
+28.0,0.78
+31.0,0.82
+34.0,0.92
+37.0,0.95
+40.0,0.98
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">22.75,0.0
+22.75,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=11
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [10, 42]
+Mean estimate of displayed sample: 22.75 ± 1.398 (95% CI)</comment>
+				</plot>
+				<plot title="Cumulative Probability Confidence Intervals" xaxis="max: score" yaxis="probability">
+					<series title="upper limit" type="k" color="0x0000dd" encoding="csv">10.0,0.03621669264517642
+13.0,0.11283491110546276
+16.0,0.1883011321964426
+19.0,0.3892659589074485
+22.0,0.601678870496699
+25.0,0.7964258107492681
+28.0,0.8566964232501856
+31.0,0.8896887708467395
+34.0,0.9648284374818372
+37.0,0.9835681208179479
+40.0,0.9975686631760574
+					</series>
+					<series title="lower limit" type="k" color="0xdd0000" encoding="csv">10.0,0.0
+13.0,0.016431879182052158
+16.0,0.05620702028548746
+19.0,0.2035741892507319
+22.0,0.398321129503301
+25.0,0.6107340410925516
+28.0,0.6860803462136822
+31.0,0.7305229140331881
+34.0,0.848442364135579
+37.0,0.8871650888945373
+40.0,0.9296160675289299
+					</series>
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">10.0,0.0
+13.0,0.05
+16.0,0.11
+19.0,0.29
+22.0,0.5
+25.0,0.71
+28.0,0.78
+31.0,0.82
+34.0,0.92
+37.0,0.95
+40.0,0.98
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">22.75,0.0
+22.75,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=11
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [10, 42]
+Mean estimate of displayed sample: 22.75 ± 1.398 (95% CI)</comment>
+				</plot>
+				<plot title="Frequency Histogram" xaxis="max: score" yaxis="count">
+					<series title="count" type="b(3.000000)" color="0x0000ff" encoding="csv">10.0,5.0
+13.0,6.0
+16.0,18.0
+19.0,21.0
+22.0,21.0
+25.0,7.0
+28.0,4.0
+31.0,10.0
+34.0,3.0
+37.0,3.0
+40.0,2.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">22.75,0.0
+22.75,21.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=3, bucket count=11
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [10, 42]
+Mean estimate of displayed sample: 22.75 ± 1.398 (95% CI)</comment>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>E[&lt;=3000; 100] (max: totalDeaths)</formula>
+			<comment>Cautious Q-VI - Expected max deaths within 5min [Strategy B: FroggerAltSMC]</comment>
+			<result outcome="success" type="quantity" value="≈ 5" timestamp="2026-05-16 16:18:47 +0200">
+				<details>≈ 5</details>
+				<plot title="Probability Density Distribution" xaxis="max: totalDeaths" yaxis="probability density">
+					<series title="density" type="b(1.000000)" color="0x0000ff" encoding="csv">5.0,1.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+				<plot title="Probability Distribution" xaxis="max: totalDeaths" yaxis="probability">
+					<series title="probability" type="b(1.000000)" color="0x0000ff" encoding="csv">5.0,1.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+				<plot title="Cumulative Probability Distribution" xaxis="max: totalDeaths" yaxis="probability">
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">5.0,0.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+				<plot title="Cumulative Probability Confidence Intervals" xaxis="max: totalDeaths" yaxis="probability">
+					<series title="upper limit" type="k" color="0x0000dd" encoding="csv">5.0,0.03621669264517642
+					</series>
+					<series title="lower limit" type="k" color="0xdd0000" encoding="csv">5.0,0.0
+					</series>
+					<series title="cumulative" type="l" color="0x000000" encoding="csv">5.0,0.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,1.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+				<plot title="Frequency Histogram" xaxis="max: totalDeaths" yaxis="count">
+					<series title="count" type="b(1.000000)" color="0x0000ff" encoding="csv">5.0,100.0
+					</series>
+					<series title="average" type="pl" color="0x00dd00" encoding="csv">5.0,0.0
+5.0,100.0
+					</series>
+					<comment>Parameters: α=0.05, ε=0.05, bucket width=1, bucket count=1
+Runs: 100 in total, 100 (100%) displayed, 0 (0%) remaining
+Span of displayed sample: [5, 5]
+Mean estimate of displayed sample: ≈ 5</comment>
+				</plot>
+			</result>
+		</query>
+		<query>
+			<formula>simulate[&lt;=600; 10] { frogY, lives, score }</formula>
+			<comment>Cautious Q-VII - Simulate 10 runs of 60s [Strategy B: FroggerAltSMC]</comment>
+			<result outcome="success" type="quality" timestamp="2026-05-16 16:18:53 +0200">
+				<plot title="Simulations (10)" xaxis="time" yaxis="value">
+					<series title="frogY" type="l" color="0xff0000" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+22.0,1.0
+22.0,0.0
+24.0,0.0
+24.0,1.0
+25.0,1.0
+25.0,2.0
+26.0,2.0
+26.0,1.0
+29.0,1.0
+29.0,2.0
+30.0,2.0
+30.0,3.0
+33.0,3.0
+33.0,4.0
+34.0,4.0
+34.0,3.0
+36.0,3.0
+36.0,2.0
+37.0,2.0
+37.0,3.0
+39.0,3.0
+39.0,4.0
+40.0,4.0
+40.0,3.0
+41.0,3.0
+41.0,4.0
+42.0,4.0
+42.0,5.0
+43.90324314981581,5.0
+43.90324314981581,0.0
+66.90324314981581,0.0
+66.90324314981581,1.0
+67.90324314981581,1.0
+67.90324314981581,2.0
+68.90324314981581,2.0
+68.90324314981581,3.0
+69.90324314981581,3.0
+69.90324314981581,2.0
+70.90324314981581,2.0
+70.90324314981581,1.0
+71.97312891478532,1.0
+71.97312891478532,0.0
+92.97312891478533,0.0
+92.97312891478533,1.0
+93.97312891478532,1.0
+93.97312891478532,2.0
+95.97312891478533,2.0
+95.97312891478533,1.0
+98.97312891478532,1.0
+98.97312891478532,2.0
+101.97312891478532,2.0
+101.97312891478532,1.0
+102.97312891478532,1.0
+102.97312891478532,0.0
+106.97312891478532,0.0
+106.97312891478532,1.0
+107.97312891478532,1.0
+107.97312891478532,0.0
+113.97312891478532,0.0
+113.97312891478532,1.0
+114.97312891478532,1.0
+114.97312891478532,0.0
+117.97312891478532,0.0
+117.97312891478532,1.0
+119.80755502020044,1.0
+119.80755502020044,0.0
+144.80755502020045,0.0
+144.80755502020045,1.0
+149.80755502020045,1.0
+149.80755502020045,0.0
+150.80755502020045,0.0
+150.80755502020045,1.0
+152.80755502020045,1.0
+152.80755502020045,2.0
+153.80755502020045,2.0
+153.80755502020045,3.0
+154.80755502020045,3.0
+154.80755502020045,4.0
+159.80755502020045,4.0
+159.80755502020045,3.0
+160.71752556272634,3.0
+160.71752556272634,0.0
+185.71752556272634,0.0
+185.71752556272634,1.0
+186.71752556272637,1.0
+186.71752556272637,2.0
+187.71752556272637,2.0
+187.71752556272637,1.0
+188.71752556272634,1.0
+188.71752556272634,0.0
+189.71752556272634,0.0
+189.71752556272634,1.0
+191.71752556272637,1.0
+191.71752556272637,0.0
+194.71752556272634,0.0
+194.71752556272634,1.0
+195.71752556272634,1.0
+195.71752556272634,0.0
+197.71752556272634,0.0
+197.71752556272634,1.0
+199.71752556272634,1.0
+199.71752556272634,2.0
+200.71752556272637,2.0
+200.71752556272637,3.0
+600.000002,3.0
+					</series>
+					<series title="" type="l" color="0xff0909" encoding="csv">0.0,0.0
+26.0,0.0
+26.0,1.0
+28.0,1.0
+28.0,0.0
+29.0,0.0
+29.0,1.0
+30.0,1.0
+30.0,2.0
+34.0,2.0
+34.0,3.0
+37.0,3.0
+37.0,2.0
+40.0,2.0
+40.0,1.0
+41.0,1.0
+41.0,2.0
+45.0,2.0
+45.0,1.0
+47.0,1.0
+47.0,2.0
+49.0,2.0
+49.0,3.0
+50.0,3.0
+50.0,2.0
+51.0,2.0
+51.0,3.0
+53.673502972582355,3.0
+53.673502972582355,0.0
+75.67350297258236,0.0
+75.69247461576015,1.0
+75.69247461576015,0.0
+96.69247461576015,0.0
+96.69247461576015,1.0
+97.69247461576015,1.0
+97.69247461576015,2.0
+98.69247461576015,2.0
+98.69247461576015,3.0
+100.69247461576015,3.0
+100.69247461576015,4.0
+101.69247461576015,4.0
+101.69247461576015,5.0
+102.69247461576015,5.0
+102.69247461576015,4.0
+103.69247461576015,4.0
+103.69247461576015,3.0
+105.39848190000342,3.0
+105.39848190000342,0.0
+126.39848190000342,0.0
+126.39848190000342,1.0
+127.39848190000342,1.0
+127.39848190000342,2.0
+128.39848190000342,2.0
+128.39848190000342,1.0
+129.39848190000342,1.0
+129.39848190000342,0.0
+130.39848190000342,0.0
+130.39848190000342,1.0
+131.39848190000342,1.0
+131.39848190000342,2.0
+133.39848190000342,2.0
+133.39848190000342,3.0
+134.39848190000342,3.0
+134.39848190000342,4.0
+135.39848190000342,4.0
+135.39848190000342,5.0
+143.39848190000342,5.0
+143.39848190000342,6.0
+145.39848190000342,6.0
+145.39848190000342,7.0
+146.39848190000342,7.0
+146.39848190000342,8.0
+147.39848190000342,8.0
+147.39848190000342,9.0
+148.39848190000342,9.0
+148.39848190000342,10.0
+148.73168005677996,10.0
+148.73168005677996,0.0
+170.73168005677996,0.0
+170.73168005677996,1.0
+171.73168005677996,1.0
+171.73168005677996,2.0
+600.000002,2.0
+					</series>
+					<series title="" type="l" color="0xff1212" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+24.0,1.0
+24.0,0.0
+26.0,0.0
+26.0,1.0
+29.0,1.0
+29.0,2.0
+30.0,2.0
+30.0,3.0
+32.0,3.0
+32.0,4.0
+34.0,4.0
+34.0,3.0
+35.0,3.0
+35.0,2.0
+37.0,2.0
+37.0,3.0
+41.0,3.0
+41.0,4.0
+41.31363716931082,4.0
+41.31363716931082,0.0
+64.31363716931082,0.0
+64.31363716931082,1.0
+65.31363716931082,1.0
+65.31363716931082,2.0
+68.73588726739399,2.0
+68.73588726739399,0.0
+96.73588726739399,0.0
+96.73588726739399,1.0
+97.73588726739399,1.0
+97.73588726739399,2.0
+98.85138287721202,2.0
+98.85138287721202,0.0
+120.85138287721202,0.0
+120.85138287721202,1.0
+121.85138287721202,1.0
+121.85138287721202,2.0
+124.85138287721202,2.0
+124.85138287721202,1.0
+125.85138287721202,1.0
+125.85138287721202,2.0
+127.85138287721202,2.0
+127.85138287721202,3.0
+128.85138287721202,3.0
+128.85138287721202,2.0
+129.85138287721202,2.0
+129.85138287721202,1.0
+130.85138287721202,1.0
+130.85138287721202,0.0
+131.85138287721202,0.0
+131.85138287721202,1.0
+135.85138287721202,1.0
+135.85138287721202,0.0
+138.85138287721202,0.0
+138.85138287721202,1.0
+140.85138287721202,1.0
+140.85138287721202,2.0
+141.75897478558943,2.0
+141.75897478558943,0.0
+170.75897478558943,0.0
+170.75897478558943,1.0
+173.75897478558943,1.0
+173.75897478558943,2.0
+174.75897478558943,2.0
+174.75897478558943,3.0
+175.75897478558943,3.0
+175.75897478558943,4.0
+177.75897478558943,4.0
+177.75897478558943,3.0
+178.75897478558943,3.0
+178.75897478558943,4.0
+179.75897478558943,4.0
+179.75897478558943,5.0
+180.75897478558943,5.0
+180.75897478558943,6.0
+184.75897478558943,6.0
+184.75897478558943,5.0
+185.75897478558943,5.0
+185.75897478558943,6.0
+186.75897478558943,6.0
+186.75897478558943,7.0
+600.000002,7.0
+					</series>
+					<series title="" type="l" color="0xff1b1b" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+24.0,1.0
+24.0,2.0
+33.0,2.0
+33.0,1.0
+34.0,1.0
+34.0,0.0
+35.0,0.0
+35.0,1.0
+36.0,1.0
+36.0,2.0
+47.0,2.0
+47.0,1.0
+48.0,1.0
+48.0,2.0
+49.0,2.0
+49.0,1.0
+50.0,1.0
+50.0,0.0
+54.0,0.0
+54.0,1.0
+55.0,1.0
+55.0,0.0
+58.0,0.0
+58.0,1.0
+60.0,1.0
+60.0,2.0
+62.0,2.0
+62.0,1.0
+64.66495662159286,1.0
+64.66495662159286,0.0
+85.66495662159286,0.0
+85.66495662159286,1.0
+87.66495662159286,1.0
+87.66495662159286,2.0
+88.66495662159286,2.0
+88.66495662159286,1.0
+89.66495662159286,1.0
+89.66495662159286,0.0
+91.66495662159286,0.0
+91.66495662159286,1.0
+92.66495662159286,1.0
+92.66495662159286,0.0
+93.66495662159286,0.0
+93.66495662159286,1.0
+94.66495662159286,1.0
+94.66495662159286,0.0
+97.66495662159286,0.0
+97.66495662159286,1.0
+99.66495662159286,1.0
+99.66495662159286,0.0
+102.66495662159286,0.0
+102.66495662159286,1.0
+103.66495662159286,1.0
+103.66495662159286,0.0
+107.66495662159286,0.0
+107.66495662159286,1.0
+108.66495662159286,1.0
+108.66495662159286,0.0
+113.66495662159286,0.0
+113.66495662159286,1.0
+114.15325019731222,1.0
+114.15325019731222,0.0
+135.15325019731222,0.0
+135.15325019731222,1.0
+136.15325019731222,1.0
+136.15325019731222,0.0
+137.15325019731222,0.0
+137.15325019731222,1.0
+138.15325019731222,1.0
+138.15325019731222,0.0
+139.15325019731222,0.0
+139.15325019731222,1.0
+140.15325019731222,1.0
+140.15325019731222,2.0
+141.15325019731222,2.0
+141.15325019731222,1.0
+141.82889546071215,1.0
+141.82889546071215,0.0
+165.82889546071215,0.0
+165.82889546071215,1.0
+167.82889546071218,1.0
+167.82889546071218,2.0
+168.82889546071215,2.0
+168.82889546071215,3.0
+169.82889546071215,3.0
+169.82889546071215,4.0
+170.82889546071215,4.0
+170.82889546071215,5.0
+171.82889546071215,5.0
+171.82889546071215,6.0
+172.82889546071215,6.0
+172.82889546071215,7.0
+173.75346009818873,7.0
+173.75346009818873,0.0
+194.75346009818873,0.0
+194.75346009818873,1.0
+195.75346009818873,1.0
+195.75346009818873,0.0
+199.75346009818873,0.0
+199.75346009818873,1.0
+200.75346009818873,1.0
+200.75346009818873,2.0
+204.75346009818873,2.0
+204.75346009818873,3.0
+205.75346009818873,3.0
+205.75346009818873,2.0
+210.75346009818873,2.0
+210.75346009818873,3.0
+600.000002,3.0
+					</series>
+					<series title="" type="l" color="0xff2424" encoding="csv">0.0,0.0
+22.0,0.0
+22.0,1.0
+23.0,1.0
+23.0,2.0
+24.0,2.0
+24.0,1.0
+25.0,1.0
+25.0,0.0
+34.0,0.0
+34.0,1.0
+36.0,1.0
+36.0,0.0
+38.0,0.0
+38.0,1.0
+39.0,1.0
+39.0,0.0
+41.0,0.0
+41.0,1.0
+44.0,1.0
+44.0,0.0
+50.0,0.0
+50.0,1.0
+51.0,1.0
+51.0,2.0
+52.0,2.0
+52.0,1.0
+59.0,1.0
+59.0,0.0
+61.0,0.0
+61.0,1.0
+61.65016343584284,1.0
+61.65016343584284,0.0
+88.65016343584284,0.0
+88.65016343584284,1.0
+89.65016343584284,1.0
+89.65016343584284,2.0
+90.65016343584284,2.0
+90.65016343584284,3.0
+91.65016343584284,3.0
+91.65016343584284,2.0
+92.65016343584284,2.0
+92.65016343584284,3.0
+93.65016343584284,3.0
+93.65016343584284,2.0
+95.65016343584284,2.0
+95.65016343584284,3.0
+97.57294966559857,3.0
+97.57294966559857,0.0
+130.57294966559857,0.0
+130.57294966559857,1.0
+131.57294966559857,1.0
+131.57294966559857,2.0
+133.57294966559857,2.0
+133.57294966559857,3.0
+133.7850991031155,3.0
+133.7850991031155,0.0
+155.7850991031155,0.0
+155.7850991031155,1.0
+157.7850991031155,1.0
+157.7850991031155,0.0
+159.7850991031155,0.0
+159.7850991031155,1.0
+160.7850991031155,1.0
+160.7850991031155,0.0
+162.7850991031155,0.0
+162.7850991031155,1.0
+164.7850991031155,1.0
+164.7850991031155,0.0
+173.7850991031155,0.0
+173.7850991031155,1.0
+174.7850991031155,1.0
+174.7850991031155,2.0
+175.1202464151157,2.0
+175.1202464151157,0.0
+197.1202464151157,0.0
+197.1202464151157,1.0
+198.1202464151157,1.0
+198.1202464151157,0.0
+199.1202464151157,0.0
+199.1202464151157,1.0
+201.1202464151157,1.0
+201.1202464151157,2.0
+203.1202464151157,2.0
+203.1202464151157,3.0
+600.000002,3.0
+					</series>
+					<series title="" type="l" color="0xff2d2d" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+26.0,1.0
+26.0,0.0
+30.0,0.0
+30.0,1.0
+32.0,1.0
+32.0,2.0
+34.0,2.0
+34.0,1.0
+37.0,1.0
+37.0,2.0
+39.0,2.0
+39.0,1.0
+40.0,1.0
+40.0,2.0
+42.0,2.0
+42.0,3.0
+43.775424431078136,3.0
+43.775424431078136,0.0
+65.77542443107814,0.0
+65.77542443107814,1.0
+68.77542443107814,1.0
+68.77542443107814,2.0
+69.77542443107814,2.0
+69.77542443107814,3.0
+70.77542443107814,3.0
+70.77542443107814,4.0
+71.77542443107814,4.0
+71.77542443107814,5.0
+72.77542443107814,5.0
+72.77542443107814,4.0
+74.77542443107814,4.0
+74.77542443107814,5.0
+75.77542443107814,5.0
+75.77542443107814,6.0
+77.77542443107814,6.0
+77.77542443107814,5.0
+78.82886745454744,5.0
+78.82886745454744,0.0
+101.82886745454745,0.0
+101.82886745454745,1.0
+104.82886745454745,1.0
+104.82886745454745,0.0
+105.82886745454745,0.0
+105.82886745454745,1.0
+107.82886745454745,1.0
+107.82886745454745,0.0
+111.82886745454745,0.0
+111.82886745454745,1.0
+113.82886745454745,1.0
+113.82886745454745,2.0
+114.82886745454745,2.0
+114.82886745454745,1.0
+115.77800166153311,1.0
+115.77800166153311,0.0
+139.7780016615331,0.0
+139.7780016615331,1.0
+141.7780016615331,1.0
+141.92554293701386,2.0
+141.92554293701386,0.0
+162.92554293701386,0.0
+162.92554293701386,1.0
+600.000002,1.0
+					</series>
+					<series title="" type="l" color="0xff3636" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+25.0,1.0
+25.0,2.0
+27.0,2.0
+27.0,3.0
+28.0,3.0
+28.0,4.0
+28.267173112835735,4.0
+28.267173112835735,0.0
+50.267173112835735,0.0
+50.267173112835735,1.0
+51.21451808589953,1.0
+51.21451808589953,0.0
+72.21451808589953,0.0
+72.21451808589953,1.0
+73.21451808589953,1.0
+73.21451808589953,2.0
+73.83198486043582,2.0
+73.83198486043582,0.0
+95.83198486043582,0.0
+95.83198486043582,1.0
+97.83198486043582,1.0
+97.83198486043582,2.0
+98.83198486043582,2.0
+98.83198486043582,1.0
+100.83198486043582,1.0
+100.83198486043582,0.0
+103.83198486043582,0.0
+103.83198486043582,1.0
+104.83198486043582,1.0
+104.83198486043582,0.0
+109.83198486043582,0.0
+109.83198486043582,1.0
+109.99067721803183,1.0
+109.99067721803183,0.0
+137.99067721803183,0.0
+137.99067721803183,1.0
+138.99067721803183,1.0
+138.99067721803183,0.0
+140.99067721803186,0.0
+140.99067721803186,1.0
+145.99067721803183,1.0
+145.99067721803183,2.0
+153.99067721803183,2.0
+153.99067721803183,3.0
+154.99067721803183,3.0
+154.99067721803183,4.0
+155.99067721803183,4.0
+155.99067721803183,5.0
+600.000002,5.0
+					</series>
+					<series title="" type="l" color="0xff3e3e" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+24.0,1.0
+24.0,0.0
+29.0,0.0
+29.0,1.0
+31.0,1.0
+31.0,0.0
+32.0,0.0
+32.0,1.0
+33.0,1.0
+33.0,0.0
+36.0,0.0
+36.0,1.0
+38.0,1.0
+38.0,0.0
+45.0,0.0
+45.0,1.0
+47.0,1.0
+47.0,0.0
+50.0,0.0
+50.0,1.0
+51.0,1.0
+51.0,2.0
+52.0,2.0
+52.0,1.0
+53.0,1.0
+53.0,2.0
+55.0,2.0
+55.0,3.0
+56.0,3.0
+56.0,4.0
+57.0,4.0
+57.0,5.0
+58.47486268309876,5.0
+58.47486268309876,0.0
+80.47486268309876,0.0
+80.47486268309876,1.0
+81.47486268309876,1.0
+81.47486268309876,0.0
+84.47486268309876,0.0
+84.47486268309876,1.0
+85.47486268309876,1.0
+85.47486268309876,2.0
+85.76795272016898,2.0
+85.76795272016898,0.0
+106.76795272016898,0.0
+106.76795272016898,1.0
+107.76795272016898,1.0
+107.76795272016898,0.0
+113.76795272016898,0.0
+113.76795272016898,1.0
+115.76795272016898,1.0
+115.76795272016898,2.0
+116.76795272016898,2.0
+116.76795272016898,3.0
+120.76795272016898,3.0
+120.76795272016898,2.0
+121.76795272016898,2.0
+121.76795272016898,3.0
+122.76795272016898,3.0
+122.76795272016898,2.0
+123.76795272016898,2.0
+123.76795272016898,3.0
+124.76795272016898,3.0
+124.76795272016898,4.0
+125.14723221860963,4.0
+125.14723221860963,0.0
+147.14723221860964,0.0
+147.14723221860964,1.0
+153.14723221860964,1.0
+153.14723221860964,2.0
+154.14723221860964,2.0
+154.14723221860964,3.0
+157.14723221860964,3.0
+157.14723221860964,4.0
+158.14723221860964,4.0
+158.14723221860964,3.0
+159.14723221860964,3.0
+159.14723221860964,2.0
+160.14723221860964,2.0
+160.14723221860964,1.0
+162.7131074141459,1.0
+162.7131074141459,0.0
+184.7131074141459,0.0
+184.7131074141459,1.0
+185.7131074141459,1.0
+185.7131074141459,2.0
+187.7131074141459,2.0
+187.7131074141459,3.0
+188.7131074141459,3.0
+188.7131074141459,2.0
+190.7131074141459,2.0
+190.7131074141459,3.0
+191.7131074141459,3.0
+191.7131074141459,4.0
+194.7131074141459,4.0
+194.7131074141459,3.0
+600.000002,3.0
+					</series>
+					<series title="" type="l" color="0xff4747" encoding="csv">0.0,0.0
+24.0,0.0
+24.0,1.0
+28.0,1.0
+28.0,0.0
+34.0,0.0
+34.0,1.0
+35.0,1.0
+35.0,0.0
+39.0,0.0
+39.0,1.0
+43.0,1.0
+43.0,2.0
+45.0,2.0
+45.0,1.0
+46.0,1.0
+46.0,0.0
+50.0,0.0
+50.0,1.0
+51.0,1.0
+51.0,2.0
+52.0,2.0
+52.0,3.0
+54.0,3.0
+54.02376593905501,4.0
+54.02376593905501,0.0
+77.02376593905501,0.0
+77.02376593905501,1.0
+78.0151614363397,1.0
+78.0151614363397,0.0
+100.0151614363397,0.0
+100.0151614363397,1.0
+101.0151614363397,1.0
+101.0151614363397,0.0
+102.0151614363397,0.0
+102.0151614363397,1.0
+103.0151614363397,1.0
+103.0151614363397,0.0
+104.0151614363397,0.0
+104.0151614363397,1.0
+105.0151614363397,1.0
+105.0151614363397,2.0
+106.0151614363397,2.0
+106.0151614363397,3.0
+107.0151614363397,3.0
+107.0151614363397,2.0
+109.0151614363397,2.0
+109.0151614363397,3.0
+109.47034786973134,3.0
+109.47034786973134,0.0
+132.47034786973134,0.0
+132.47034786973134,1.0
+136.47034786973134,1.0
+136.47034786973134,0.0
+137.47034786973134,0.0
+137.47034786973134,1.0
+138.47034786973134,1.0
+138.47034786973134,0.0
+139.47034786973134,0.0
+139.47034786973134,1.0
+140.47034786973134,1.0
+140.47034786973134,2.0
+141.47034786973134,2.0
+141.47034786973134,3.0
+142.47034786973134,3.0
+142.47034786973134,4.0
+145.47034786973134,4.0
+145.47034786973134,5.0
+146.47034786973134,5.0
+146.47034786973134,6.0
+147.47034786973134,6.0
+147.47034786973134,5.0
+148.47034786973134,5.0
+148.47034786973134,6.0
+150.47034786973134,6.0
+150.47034786973134,7.0
+151.47034786973134,7.0
+151.47034786973134,8.0
+152.4027179511234,8.0
+152.4027179511234,0.0
+174.4027179511234,0.0
+174.4027179511234,1.0
+175.40271795112338,1.0
+175.40271795112338,2.0
+600.000002,2.0
+					</series>
+					<series title="" type="l" color="0xff5050" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+23.211939332075417,1.0
+23.211939332075417,0.0
+44.21193933207542,0.0
+44.21193933207542,1.0
+50.21193933207542,1.0
+50.21193933207542,0.0
+51.21193933207542,0.0
+51.21193933207542,1.0
+51.760516760870814,1.0
+51.760516760870814,0.0
+72.76051676087081,0.0
+72.76051676087081,1.0
+74.76051676087081,1.0
+74.76051676087081,2.0
+75.76051676087081,2.0
+75.76051676087081,3.0
+76.76051676087081,3.0
+76.76051676087081,4.0
+77.8085721549578,4.0
+77.8085721549578,0.0
+98.80857215495782,0.0
+98.80857215495782,1.0
+99.80857215495782,1.0
+99.80857215495782,0.0
+102.8085721549578,0.0
+102.8085721549578,1.0
+103.8085721549578,1.0
+103.8085721549578,0.0
+104.80857215495782,0.0
+104.80857215495782,1.0
+105.8085721549578,1.0
+105.8085721549578,2.0
+106.80857215495782,2.0
+106.80857215495782,1.0
+108.80857215495782,1.0
+108.80857215495782,2.0
+112.80857215495782,2.0
+112.80857215495782,1.0
+113.80857215495782,1.0
+113.80857215495782,2.0
+116.80857215495782,2.0
+116.80857215495782,1.0
+117.80857215495782,1.0
+117.80857215495782,2.0
+119.80857215495782,2.0
+119.80857215495782,1.0
+121.8085721549578,1.0
+121.8085721549578,0.0
+133.8085721549578,0.0
+133.8085721549578,1.0
+134.8085721549578,1.0
+134.8085721549578,0.0
+135.8085721549578,0.0
+135.8085721549578,1.0
+137.8085721549578,1.0
+137.8085721549578,2.0
+139.8085721549578,2.0
+139.8085721549578,3.0
+140.80857215495783,3.0
+140.80857215495783,4.0
+142.8085721549578,4.0
+142.8085721549578,5.0
+146.8085721549578,5.0
+146.8085721549578,4.0
+147.82023937720805,4.0
+147.82023937720805,0.0
+168.82023937720805,0.0
+168.82023937720805,1.0
+169.82023937720805,1.0
+169.82023937720805,2.0
+172.82023937720805,2.0
+172.82023937720805,1.0
+173.82023937720805,1.0
+173.82023937720805,2.0
+174.82023937720805,2.0
+174.82023937720805,1.0
+600.000002,1.0
+					</series>
+					<series title="lives" type="l" color="0x00ff00" encoding="csv">0.0,5.0
+43.65706720250248,5.0
+43.65706720250248,4.0
+71.90324314981581,4.0
+71.90324314981581,3.0
+118.97312891478532,3.0
+118.97312891478532,2.0
+160.0,2.0
+160.0,1.0
+200.71752556272637,1.0
+200.71752556272637,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x09ff09" encoding="csv">0.0,5.0
+53.0,5.0
+53.0,4.0
+75.67350297258236,4.0
+75.67350297258236,3.0
+105.0,3.0
+105.0,2.0
+148.39848190000342,2.0
+148.39848190000342,1.0
+171.73168005677996,1.0
+171.73168005677996,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x12ff12" encoding="csv">0.0,5.0
+41.0,5.0
+41.0,4.0
+68.31363716931082,4.0
+68.31363716931082,3.0
+98.73588726739399,3.0
+98.73588726739399,2.0
+140.85138287721202,2.0
+140.85138287721202,1.0
+186.75897478558943,1.0
+186.75897478558943,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x1bff1b" encoding="csv">0.0,5.0
+64.0,5.0
+64.0,4.0
+113.66495662159286,4.0
+113.66495662159286,3.0
+141.15325019731222,3.0
+141.15325019731222,2.0
+172.82889546071215,2.0
+172.82889546071215,1.0
+210.75346009818873,1.0
+210.75346009818873,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x24ff24" encoding="csv">0.0,5.0
+61.0,5.0
+61.0,4.0
+96.65016343584284,4.0
+96.65016343584284,3.0
+133.57294966559857,3.0
+133.57294966559857,2.0
+174.7850991031155,2.0
+174.7850991031155,1.0
+203.1202464151157,1.0
+203.1202464151157,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x2dff2d" encoding="csv">0.0,5.0
+43.0,5.0
+43.0,4.0
+78.77542443107814,4.0
+78.77542443107814,3.0
+114.82886745454745,3.0
+114.82886745454745,2.0
+141.7780016615331,2.0
+141.7780016615331,1.0
+165.92554293701386,1.0
+165.92554293701386,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x36ff36" encoding="csv">0.0,5.0
+28.0,5.0
+28.0,4.0
+51.0,4.0
+51.0,3.0
+73.21451808589953,3.0
+73.21451808589953,2.0
+109.83198486043582,2.0
+109.83198486043582,1.0
+156.99067721803183,1.0
+156.99067721803183,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x3eff3e" encoding="csv">0.0,5.0
+58.0,5.0
+58.0,4.0
+85.47486268309876,4.0
+85.47486268309876,3.0
+124.76795272016898,3.0
+124.76795272016898,2.0
+162.14723221860964,2.0
+162.14723221860964,1.0
+195.0,1.0
+195.0,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x47ff47" encoding="csv">0.0,5.0
+54.0,5.0
+54.0,4.0
+78.0,4.0
+78.0,3.0
+109.0151614363397,3.0
+109.0151614363397,2.0
+151.47034786973134,2.0
+151.47034786973134,1.0
+175.40271795112338,1.0
+175.40271795112338,0.0
+600.000002,0.0
+					</series>
+					<series title="" type="l" color="0x50ff50" encoding="csv">0.0,5.0
+23.0,5.0
+23.0,4.0
+51.21193933207542,4.0
+51.21193933207542,3.0
+77.76051676087081,3.0
+77.76051676087081,2.0
+147.8085721549578,2.0
+147.8085721549578,1.0
+174.82023937720805,1.0
+174.82023937720805,0.0
+600.000002,0.0
+					</series>
+					<series title="score" type="l" color="0x0000ff" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+24.0,1.0
+24.0,2.0
+25.0,2.0
+25.0,3.0
+29.0,3.0
+29.0,4.0
+30.0,4.0
+30.0,5.0
+33.0,5.0
+33.0,6.0
+37.0,6.0
+37.0,7.0
+39.0,7.0
+39.0,8.0
+41.0,8.0
+41.0,9.0
+42.0,9.0
+42.0,10.0
+66.90324314981581,10.0
+66.90324314981581,11.0
+67.90324314981581,11.0
+67.90324314981581,12.0
+68.90324314981581,12.0
+68.90324314981581,13.0
+92.97312891478533,13.0
+92.97312891478533,14.0
+93.97312891478532,14.0
+93.97312891478532,15.0
+98.97312891478532,15.0
+98.97312891478532,16.0
+106.97312891478532,16.0
+106.97312891478532,17.0
+113.97312891478532,17.0
+113.97312891478532,18.0
+117.97312891478532,18.0
+117.97312891478532,19.0
+144.80755502020045,19.0
+144.80755502020045,20.0
+150.80755502020045,20.0
+150.80755502020045,21.0
+152.80755502020045,21.0
+152.80755502020045,22.0
+153.80755502020045,22.0
+153.80755502020045,23.0
+154.80755502020045,23.0
+154.80755502020045,24.0
+185.71752556272634,24.0
+185.71752556272634,25.0
+186.71752556272637,25.0
+186.71752556272637,26.0
+189.71752556272634,26.0
+189.71752556272634,27.0
+194.71752556272634,27.0
+194.71752556272634,28.0
+197.71752556272634,28.0
+197.71752556272634,29.0
+199.71752556272634,29.0
+199.71752556272634,30.0
+200.71752556272637,30.0
+200.71752556272637,31.0
+600.000002,31.0
+					</series>
+					<series title="" type="l" color="0x0909ff" encoding="csv">0.0,0.0
+26.0,0.0
+26.0,1.0
+29.0,1.0
+29.0,2.0
+30.0,2.0
+30.0,3.0
+34.0,3.0
+34.0,4.0
+41.0,4.0
+41.0,5.0
+47.0,5.0
+47.0,6.0
+49.0,6.0
+49.0,7.0
+51.0,7.0
+51.0,8.0
+75.67350297258236,8.0
+75.67350297258236,9.0
+96.69247461576015,9.0
+96.69247461576015,10.0
+97.69247461576015,10.0
+97.69247461576015,11.0
+98.69247461576015,11.0
+98.69247461576015,12.0
+100.69247461576015,12.0
+100.69247461576015,13.0
+101.69247461576015,13.0
+101.69247461576015,14.0
+126.39848190000342,14.0
+126.39848190000342,15.0
+127.39848190000342,15.0
+127.39848190000342,16.0
+130.39848190000342,16.0
+130.39848190000342,17.0
+131.39848190000342,17.0
+131.39848190000342,18.0
+133.39848190000342,18.0
+133.39848190000342,19.0
+134.39848190000342,19.0
+134.39848190000342,20.0
+135.39848190000342,20.0
+135.39848190000342,21.0
+143.39848190000342,21.0
+143.39848190000342,22.0
+145.39848190000342,22.0
+145.39848190000342,23.0
+146.39848190000342,23.0
+146.39848190000342,24.0
+147.39848190000342,24.0
+147.39848190000342,25.0
+148.39848190000342,25.0
+148.39848190000342,26.0
+170.73168005677996,26.0
+170.73168005677996,27.0
+171.73168005677996,27.0
+171.73168005677996,28.0
+600.000002,28.0
+					</series>
+					<series title="" type="l" color="0x1212ff" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+26.0,1.0
+26.0,2.0
+29.0,2.0
+29.0,3.0
+30.0,3.0
+30.0,4.0
+32.0,4.0
+32.0,5.0
+37.0,5.0
+37.0,6.0
+41.0,6.0
+41.0,7.0
+64.31363716931082,7.0
+64.31363716931082,8.0
+65.31363716931082,8.0
+65.31363716931082,9.0
+96.73588726739399,9.0
+96.73588726739399,10.0
+97.73588726739399,10.0
+97.73588726739399,11.0
+120.85138287721202,11.0
+120.85138287721202,12.0
+121.85138287721202,12.0
+121.85138287721202,13.0
+125.85138287721202,13.0
+125.85138287721202,14.0
+127.85138287721202,14.0
+127.85138287721202,15.0
+131.85138287721202,15.0
+131.85138287721202,16.0
+138.85138287721202,16.0
+138.85138287721202,17.0
+140.85138287721202,17.0
+140.85138287721202,18.0
+170.75897478558943,18.0
+170.75897478558943,19.0
+173.75897478558943,19.0
+173.75897478558943,20.0
+174.75897478558943,20.0
+174.75897478558943,21.0
+175.75897478558943,21.0
+175.75897478558943,22.0
+178.75897478558943,22.0
+178.75897478558943,23.0
+179.75897478558943,23.0
+179.75897478558943,24.0
+180.75897478558943,24.0
+180.75897478558943,25.0
+185.75897478558943,25.0
+185.75897478558943,26.0
+186.75897478558943,26.0
+186.75897478558943,27.0
+600.000002,27.0
+					</series>
+					<series title="" type="l" color="0x1b1bff" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+24.0,1.0
+24.0,2.0
+35.0,2.0
+35.0,3.0
+36.0,3.0
+36.0,4.0
+48.0,4.0
+48.0,5.0
+54.0,5.0
+54.0,6.0
+58.0,6.0
+58.0,7.0
+60.0,7.0
+60.0,8.0
+85.66495662159286,8.0
+85.66495662159286,9.0
+87.66495662159286,9.0
+87.66495662159286,10.0
+91.66495662159286,10.0
+91.66495662159286,11.0
+93.66495662159286,11.0
+93.66495662159286,12.0
+97.66495662159286,12.0
+97.66495662159286,13.0
+102.66495662159286,13.0
+102.66495662159286,14.0
+107.66495662159286,14.0
+107.66495662159286,15.0
+113.66495662159286,15.0
+113.66495662159286,16.0
+135.15325019731222,16.0
+135.15325019731222,17.0
+137.15325019731222,17.0
+137.15325019731222,18.0
+139.15325019731222,18.0
+139.15325019731222,19.0
+140.15325019731222,19.0
+140.15325019731222,20.0
+165.82889546071215,20.0
+165.82889546071215,21.0
+167.82889546071218,21.0
+167.82889546071218,22.0
+168.82889546071215,22.0
+168.82889546071215,23.0
+169.82889546071215,23.0
+169.82889546071215,24.0
+170.82889546071215,24.0
+170.82889546071215,25.0
+171.82889546071215,25.0
+171.82889546071215,26.0
+172.82889546071215,26.0
+172.82889546071215,27.0
+194.75346009818873,27.0
+194.75346009818873,28.0
+199.75346009818873,28.0
+199.75346009818873,29.0
+200.75346009818873,29.0
+200.75346009818873,30.0
+204.75346009818873,30.0
+204.75346009818873,31.0
+210.75346009818873,31.0
+210.75346009818873,32.0
+600.000002,32.0
+					</series>
+					<series title="" type="l" color="0x2424ff" encoding="csv">0.0,0.0
+22.0,0.0
+22.0,1.0
+23.0,1.0
+23.0,2.0
+34.0,2.0
+34.0,3.0
+38.0,3.0
+38.0,4.0
+41.0,4.0
+41.0,5.0
+50.0,5.0
+50.0,6.0
+51.0,6.0
+51.0,7.0
+61.0,7.0
+61.0,8.0
+88.65016343584284,8.0
+88.65016343584284,9.0
+89.65016343584284,9.0
+89.65016343584284,10.0
+90.65016343584284,10.0
+90.65016343584284,11.0
+92.65016343584284,11.0
+92.65016343584284,12.0
+95.65016343584284,12.0
+95.65016343584284,13.0
+130.57294966559857,13.0
+130.57294966559857,14.0
+131.57294966559857,14.0
+131.57294966559857,15.0
+133.57294966559857,15.0
+133.57294966559857,16.0
+155.7850991031155,16.0
+155.7850991031155,17.0
+159.7850991031155,17.0
+159.7850991031155,18.0
+162.7850991031155,18.0
+162.7850991031155,19.0
+173.7850991031155,19.0
+173.7850991031155,20.0
+174.7850991031155,20.0
+174.7850991031155,21.0
+197.1202464151157,21.0
+197.1202464151157,22.0
+199.1202464151157,22.0
+199.1202464151157,23.0
+201.1202464151157,23.0
+201.1202464151157,24.0
+203.1202464151157,24.0
+203.1202464151157,25.0
+600.000002,25.0
+					</series>
+					<series title="" type="l" color="0x2d2dff" encoding="csv">0.0,0.0
+21.0,0.0
+21.0,1.0
+30.0,1.0
+30.0,2.0
+32.0,2.0
+32.0,3.0
+37.0,3.0
+37.0,4.0
+40.0,4.0
+40.0,5.0
+42.0,5.0
+42.0,6.0
+65.77542443107814,6.0
+65.77542443107814,7.0
+68.77542443107814,7.0
+68.77542443107814,8.0
+69.77542443107814,8.0
+69.77542443107814,9.0
+70.77542443107814,9.0
+70.77542443107814,10.0
+71.77542443107814,10.0
+71.77542443107814,11.0
+74.77542443107814,11.0
+74.77542443107814,12.0
+75.77542443107814,12.0
+75.77542443107814,13.0
+101.82886745454745,13.0
+101.82886745454745,14.0
+105.82886745454745,14.0
+105.82886745454745,15.0
+111.82886745454745,15.0
+111.82886745454745,16.0
+113.82886745454745,16.0
+113.82886745454745,17.0
+139.7780016615331,17.0
+139.7780016615331,18.0
+141.7780016615331,18.0
+141.7780016615331,19.0
+162.92554293701386,19.0
+162.92554293701386,20.0
+600.000002,20.0
+					</series>
+					<series title="" type="l" color="0x3636ff" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+25.0,1.0
+25.0,2.0
+27.0,2.0
+27.0,3.0
+28.0,3.0
+28.0,4.0
+50.267173112835735,4.0
+50.267173112835735,5.0
+72.21451808589953,5.0
+72.21451808589953,6.0
+73.21451808589953,6.0
+73.21451808589953,7.0
+95.83198486043582,7.0
+95.83198486043582,8.0
+97.83198486043582,8.0
+97.83198486043582,9.0
+103.83198486043582,9.0
+103.83198486043582,10.0
+109.83198486043582,10.0
+109.83198486043582,11.0
+137.99067721803183,11.0
+137.99067721803183,12.0
+140.99067721803186,12.0
+140.99067721803186,13.0
+145.99067721803183,13.0
+145.99067721803183,14.0
+153.99067721803183,14.0
+153.99067721803183,15.0
+154.99067721803183,15.0
+154.99067721803183,16.0
+155.99067721803183,16.0
+155.99067721803183,17.0
+600.000002,17.0
+					</series>
+					<series title="" type="l" color="0x3e3eff" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+29.0,1.0
+29.0,2.0
+32.0,2.0
+32.0,3.0
+36.0,3.0
+36.0,4.0
+45.0,4.0
+45.0,5.0
+50.0,5.0
+50.0,6.0
+51.0,6.0
+51.0,7.0
+53.0,7.0
+53.0,8.0
+55.0,8.0
+55.0,9.0
+56.0,9.0
+56.0,10.0
+57.0,10.0
+57.0,11.0
+80.47486268309876,11.0
+80.47486268309876,12.0
+84.47486268309876,12.0
+84.47486268309876,13.0
+85.47486268309876,13.0
+85.47486268309876,14.0
+106.76795272016898,14.0
+106.76795272016898,15.0
+113.76795272016898,15.0
+113.76795272016898,16.0
+115.76795272016898,16.0
+115.76795272016898,17.0
+116.76795272016898,17.0
+116.76795272016898,18.0
+121.76795272016898,18.0
+121.76795272016898,19.0
+123.76795272016898,19.0
+123.76795272016898,20.0
+124.76795272016898,20.0
+124.76795272016898,21.0
+147.14723221860964,21.0
+147.14723221860964,22.0
+153.14723221860964,22.0
+153.14723221860964,23.0
+154.14723221860964,23.0
+154.14723221860964,24.0
+157.14723221860964,24.0
+157.14723221860964,25.0
+184.7131074141459,25.0
+184.7131074141459,26.0
+185.7131074141459,26.0
+185.7131074141459,27.0
+187.7131074141459,27.0
+187.7131074141459,28.0
+190.7131074141459,28.0
+190.7131074141459,29.0
+191.7131074141459,29.0
+191.7131074141459,30.0
+600.000002,30.0
+					</series>
+					<series title="" type="l" color="0x4747ff" encoding="csv">0.0,0.0
+24.0,0.0
+24.0,1.0
+34.0,1.0
+34.0,2.0
+39.0,2.0
+39.0,3.0
+43.0,3.0
+43.0,4.0
+50.0,4.0
+50.0,5.0
+51.0,5.0
+51.0,6.0
+52.0,6.0
+52.0,7.0
+54.0,7.0
+54.0,8.0
+77.02376593905501,8.0
+77.02376593905501,9.0
+100.0151614363397,9.0
+100.0151614363397,10.0
+102.0151614363397,10.0
+102.0151614363397,11.0
+104.0151614363397,11.0
+104.0151614363397,12.0
+105.0151614363397,12.0
+105.0151614363397,13.0
+106.0151614363397,13.0
+106.0151614363397,14.0
+109.0151614363397,14.0
+109.0151614363397,15.0
+132.47034786973134,15.0
+132.47034786973134,16.0
+137.47034786973134,16.0
+137.47034786973134,17.0
+139.47034786973134,17.0
+139.47034786973134,18.0
+140.47034786973134,18.0
+140.47034786973134,19.0
+141.47034786973134,19.0
+141.47034786973134,20.0
+142.47034786973134,20.0
+142.47034786973134,21.0
+145.47034786973134,21.0
+145.47034786973134,22.0
+146.47034786973134,22.0
+146.47034786973134,23.0
+148.47034786973134,23.0
+148.47034786973134,24.0
+150.47034786973134,24.0
+150.47034786973134,25.0
+151.47034786973134,25.0
+151.47034786973134,26.0
+174.4027179511234,26.0
+174.4027179511234,27.0
+175.40271795112338,27.0
+175.40271795112338,28.0
+600.000002,28.0
+					</series>
+					<series title="" type="l" color="0x5050ff" encoding="csv">0.0,0.0
+23.0,0.0
+23.0,1.0
+44.21193933207542,1.0
+44.21193933207542,2.0
+51.21193933207542,2.0
+51.21193933207542,3.0
+72.76051676087081,3.0
+72.76051676087081,4.0
+74.76051676087081,4.0
+74.76051676087081,5.0
+75.76051676087081,5.0
+75.76051676087081,6.0
+76.76051676087081,6.0
+76.76051676087081,7.0
+98.80857215495782,7.0
+98.80857215495782,8.0
+102.8085721549578,8.0
+102.8085721549578,9.0
+104.80857215495782,9.0
+104.80857215495782,10.0
+105.8085721549578,10.0
+105.8085721549578,11.0
+108.80857215495782,11.0
+108.80857215495782,12.0
+113.80857215495782,12.0
+113.80857215495782,13.0
+117.80857215495782,13.0
+117.80857215495782,14.0
+133.8085721549578,14.0
+133.8085721549578,15.0
+135.8085721549578,15.0
+135.8085721549578,16.0
+137.8085721549578,16.0
+137.8085721549578,17.0
+139.8085721549578,17.0
+139.8085721549578,18.0
+140.80857215495783,18.0
+140.80857215495783,19.0
+142.8085721549578,19.0
+142.8085721549578,20.0
+168.82023937720805,20.0
+168.82023937720805,21.0
+169.82023937720805,21.0
+169.82023937720805,22.0
+173.82023937720805,22.0
+173.82023937720805,23.0
+600.000002,23.0
+					</series>
+					<comment/>
+				</plot>
+			</result>
+		</query>
+	</queries>
+</nta>
